@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from apps.api.markov_runtime.evidence_store import EvidenceStore
+from apps.api.markov_runtime.models import NodeState
+from apps.api.markov_runtime.runtime import GovernanceRuntime
+
+
+router = APIRouter(prefix="/api", tags=["runs"])
+
+
+class RunOptions(BaseModel):
+    max_steps: int = Field(default=20, ge=1, le=200)
+    allow_stub_llm: bool = True
+
+
+class RunCreateRequest(BaseModel):
+    input_text: str
+    run_options: RunOptions = RunOptions()
+
+
+RUN_STORE: dict[str, dict[str, Any]] = {}
+
+
+def _clarify_answer_provider(state: NodeState) -> dict[str, Any]:
+    # In demo, auto-fill a target if user didn't provide.
+    # UI can later provide user input; for API-only demo we choose a deterministic value.
+    return {"target": "demo_target"}
+
+
+def _runtime() -> GovernanceRuntime:
+    project_root = Path(__file__).resolve().parents[3]  # .../project
+    store = EvidenceStore(base_dir=str(project_root / "evidence"))
+    return GovernanceRuntime(store=store, project_root=project_root, clarify_answer_provider=_clarify_answer_provider)
+
+
+@router.post("/runs")
+def create_run(req: RunCreateRequest):
+    input_text = (req.input_text or "").strip()
+    if not input_text:
+        raise HTTPException(status_code=400, detail="input_text is required")
+
+    run_id = "run_" + uuid.uuid4().hex[:12]
+    state = NodeState(state_id="st_" + uuid.uuid4().hex[:12], input_text=input_text)
+
+    rt = _runtime()
+    final_state, trace, status = rt.run_until_done(state, max_steps=req.run_options.max_steps)
+
+    RUN_STORE[run_id] = {"run_id": run_id, "status": status, "final_state": final_state, "trace": trace}
+
+    return {
+        "run_id": run_id,
+        "status": status,
+        "final_state": {
+            "state_id": final_state.state_id,
+            "task_type": final_state.task_type,
+            "violations": [v.__dict__ for v in final_state.violations],
+            "missing_fields": [mf.__dict__ for mf in final_state.missing_fields],
+            "return_to": final_state.return_to,
+            "counters": final_state.counters,
+            "evidence_refs": {
+                "context_snapshot_ref": final_state.evidence_refs.context_snapshot_ref,
+                "execution_record_refs": final_state.evidence_refs.execution_record_refs,
+            },
+        },
+        "trace": trace,
+    }
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: str):
+    if run_id not in RUN_STORE:
+        raise HTTPException(status_code=404, detail="run not found")
+    payload = RUN_STORE[run_id]
+    s = payload["final_state"]
+    return {
+        "run_id": payload["run_id"],
+        "status": payload["status"],
+        "final_state": {
+            "state_id": s.state_id,
+            "task_type": s.task_type,
+            "violations": [v.__dict__ for v in s.violations],
+            "missing_fields": [mf.__dict__ for mf in s.missing_fields],
+            "return_to": s.return_to,
+            "counters": s.counters,
+            "evidence_refs": {
+                "context_snapshot_ref": s.evidence_refs.context_snapshot_ref,
+                "execution_record_refs": s.evidence_refs.execution_record_refs,
+            },
+        },
+        "trace": payload["trace"],
+    }
+
+
+@router.get("/runs/{run_id}/evidence/context")
+def get_context(run_id: str):
+    if run_id not in RUN_STORE:
+        raise HTTPException(status_code=404, detail="run not found")
+    s: NodeState = RUN_STORE[run_id]["final_state"]
+    ref = s.evidence_refs.context_snapshot_ref
+    if not ref:
+        raise HTTPException(status_code=404, detail="context snapshot not found")
+    store = _runtime().store
+    return store.get(ref)
+
+
+@router.get("/runs/{run_id}/evidence/executions")
+def get_executions(run_id: str):
+    if run_id not in RUN_STORE:
+        raise HTTPException(status_code=404, detail="run not found")
+    s: NodeState = RUN_STORE[run_id]["final_state"]
+    store = _runtime().store
+    records = []
+    for ref in s.evidence_refs.execution_record_refs:
+        rec = store.get(ref)
+        records.append({
+            "execution_id": rec.get("execution_id"),
+            "created_at": rec.get("created_at"),
+            "node": rec.get("node"),
+        })
+    return {"run_id": run_id, "records": records}
