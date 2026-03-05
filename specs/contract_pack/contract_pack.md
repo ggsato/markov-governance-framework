@@ -44,7 +44,10 @@ Request
   "input_text": "string",
   "run_options": {
     "max_steps": 20,
-    "allow_stub_llm": true
+    "llm_provider": "stub",
+    "llm_model": "gpt-4.1-mini",
+    "llm_base_url": "https://api.openai.com/v1",
+    "llm_api_key_env": "OPENAI_API_KEY"
   }
 }
 ```
@@ -160,3 +163,27 @@ Response 404
 - AC-02 Evidence context が取得でき、snapshot_id が存在する
 - AC-03 executions が1件以上返る
 - AC-04 Clarify ケースで missing_fields が返る
+
+
+### 2.3 POST /api/runs/{run_id}/resume
+
+Clarifyで停止したRunに対し、ユーザー回答（clarify_answers）を渡して続行する。
+
+Request
+
+```json
+{
+  "clarify_answers": {
+    "target": "string"
+  },
+  "run_options": {
+    "max_steps": 20,
+    "llm_provider": "stub",
+    "llm_model": "gpt-4.1-mini",
+    "llm_base_url": "https://api.openai.com/v1",
+    "llm_api_key_env": "OPENAI_API_KEY"
+  }
+}
+```
+
+Response 200 は /api/runs と同じ形式で、status が done / failed / needs_clarification のいずれか。

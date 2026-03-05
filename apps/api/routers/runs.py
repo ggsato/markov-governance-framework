@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from apps.api.markov_runtime.evidence_store import EvidenceStore
 from apps.api.markov_runtime.models import NodeState
 from apps.api.markov_runtime.runtime import GovernanceRuntime
+from apps.api.markov_runtime.llm import LLMConfig, ProviderName
 
 
 router = APIRouter(prefix="/api", tags=["runs"])
@@ -17,13 +18,21 @@ router = APIRouter(prefix="/api", tags=["runs"])
 
 class RunOptions(BaseModel):
     max_steps: int = Field(default=20, ge=1, le=200)
-    allow_stub_llm: bool = True
+    # LLM configuration for the demo
+    llm_provider: ProviderName = Field(default="stub")
+    llm_model: str = Field(default="gpt-4.1-mini")
+    llm_base_url: str = Field(default="https://api.openai.com/v1")
+    llm_api_key_env: str = Field(default="OPENAI_API_KEY")
 
 
 class RunCreateRequest(BaseModel):
     input_text: str
     run_options: RunOptions = RunOptions()
 
+
+class RunResumeRequest(BaseModel):
+    clarify_answers: dict[str, Any] = Field(default_factory=dict)
+    run_options: RunOptions = RunOptions()
 
 RUN_STORE: dict[str, dict[str, Any]] = {}
 
@@ -34,10 +43,16 @@ def _clarify_answer_provider(state: NodeState) -> dict[str, Any]:
     return {"target": "demo_target"}
 
 
-def _runtime() -> GovernanceRuntime:
+def _runtime(opts: RunOptions) -> GovernanceRuntime:
     project_root = Path(__file__).resolve().parents[3]  # .../project
     store = EvidenceStore(base_dir=str(project_root / "evidence"))
-    return GovernanceRuntime(store=store, project_root=project_root, clarify_answer_provider=_clarify_answer_provider)
+    llm_cfg = LLMConfig(
+        provider=opts.llm_provider,
+        model=opts.llm_model,
+        api_key_env=opts.llm_api_key_env,
+        base_url=opts.llm_base_url,
+    )
+    return GovernanceRuntime(store=store, project_root=project_root, llm_cfg=llm_cfg, clarify_answer_provider=_clarify_answer_provider)
 
 
 @router.post("/runs")
@@ -49,7 +64,7 @@ def create_run(req: RunCreateRequest):
     run_id = "run_" + uuid.uuid4().hex[:12]
     state = NodeState(state_id="st_" + uuid.uuid4().hex[:12], input_text=input_text)
 
-    rt = _runtime()
+    rt = _runtime(req.run_options)
     final_state, trace, status = rt.run_until_done(state, max_steps=req.run_options.max_steps)
 
     RUN_STORE[run_id] = {"run_id": run_id, "status": status, "final_state": final_state, "trace": trace}
@@ -59,11 +74,14 @@ def create_run(req: RunCreateRequest):
         "status": status,
         "final_state": {
             "state_id": final_state.state_id,
+            "input_text": final_state.input_text,
             "task_type": final_state.task_type,
             "violations": [v.__dict__ for v in final_state.violations],
             "missing_fields": [mf.__dict__ for mf in final_state.missing_fields],
             "return_to": final_state.return_to,
             "counters": final_state.counters,
+            "metadata": final_state.metadata,
+            "working_memory": final_state.working_memory,
             "evidence_refs": {
                 "context_snapshot_ref": final_state.evidence_refs.context_snapshot_ref,
                 "execution_record_refs": final_state.evidence_refs.execution_record_refs,
@@ -72,6 +90,39 @@ def create_run(req: RunCreateRequest):
         "trace": trace,
     }
 
+
+@router.post("/runs/{run_id}/resume")
+def resume_run(run_id: str, req: RunResumeRequest):
+    if run_id not in RUN_STORE:
+        raise HTTPException(status_code=404, detail="run not found")
+    payload = RUN_STORE[run_id]
+    state: NodeState = payload["final_state"]
+    # attach answers then rerun
+    state.working_memory["clarify_answers"] = req.clarify_answers or {}
+    rt = _runtime(req.run_options)
+    final_state, trace, status = rt.run_until_done(state, max_steps=req.run_options.max_steps)
+    payload.update({"status": status, "final_state": final_state, "trace": trace})
+    return {
+        "run_id": run_id,
+        "status": status,
+        "final_state": {
+            "state_id": final_state.state_id,
+            "input_text": final_state.input_text,
+            "task_type": final_state.task_type,
+            "violations": [v.__dict__ for v in final_state.violations],
+            "missing_fields": [mf.__dict__ for mf in final_state.missing_fields],
+            "return_to": final_state.return_to,
+            "counters": final_state.counters,
+            "metadata": final_state.metadata,
+            "working_memory": final_state.working_memory,
+            "evidence_refs": {
+                "context_snapshot_ref": final_state.evidence_refs.context_snapshot_ref,
+                "execution_record_refs": final_state.evidence_refs.execution_record_refs,
+            },
+            "working_memory": final_state.working_memory,
+        },
+        "trace": trace,
+    }
 
 @router.get("/runs/{run_id}")
 def get_run(run_id: str):
@@ -89,6 +140,7 @@ def get_run(run_id: str):
             "missing_fields": [mf.__dict__ for mf in s.missing_fields],
             "return_to": s.return_to,
             "counters": s.counters,
+            "working_memory": s.working_memory,
             "evidence_refs": {
                 "context_snapshot_ref": s.evidence_refs.context_snapshot_ref,
                 "execution_record_refs": s.evidence_refs.execution_record_refs,
@@ -106,7 +158,7 @@ def get_context(run_id: str):
     ref = s.evidence_refs.context_snapshot_ref
     if not ref:
         raise HTTPException(status_code=404, detail="context snapshot not found")
-    store = _runtime().store
+    store = _runtime(RunOptions()).store
     return store.get(ref)
 
 
@@ -115,7 +167,7 @@ def get_executions(run_id: str):
     if run_id not in RUN_STORE:
         raise HTTPException(status_code=404, detail="run not found")
     s: NodeState = RUN_STORE[run_id]["final_state"]
-    store = _runtime().store
+    store = _runtime(RunOptions()).store
     records = []
     for ref in s.evidence_refs.execution_record_refs:
         rec = store.get(ref)

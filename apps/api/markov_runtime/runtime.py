@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
+from .llm import LLMClient, LLMConfig, LLMRateLimitError, LLMTransientError
+
 from .evidence_store import EvidenceStore, _now_iso, as_jsonable
 from .models import MissingField, NodeState, Violation
 
@@ -48,16 +50,19 @@ class IntakeNode(BaseNode):
 class ClassifyNode(BaseNode):
     node_type = "Classify"
 
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         text = state.input_text
-        # Very small taxonomy for demo
-        if any(k in text for k in ["障害", "バグ", "落ちる", "エラー"]):
-            state.task_type = "Incident"
-        elif any(k in text for k in ["やって", "実行", "作って", "変更", "追加"]):
-            state.task_type = "Request"
-        else:
+        try:
+            state.task_type = self.llm.classify_intent(text)
+        except Exception as e:
+            # fallback to deterministic stub-like classification
             state.task_type = "Query"
+            state.metadata["classify_error"] = str(e)
+
         # clear classification violation
         state.violations = [v for v in state.violations if v.code != "V_TASK_UNCLASSIFIED"]
         if state.task_type is None:
@@ -80,6 +85,9 @@ class PolicyGateNode(BaseNode):
 class ExecuteNode(BaseNode):
     node_type = "Execute"
 
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         # If request-like, require a target field for demo
@@ -96,13 +104,57 @@ class ExecuteNode(BaseNode):
             state.violations.append(Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1}))
             return state
 
-        # Produce a simple answer/result
-        if state.task_type == "Query":
-            state.working_memory["result"] = "Markov Governance は、答えの再現ではなく統治された状態遷移と証跡の再現性で制御する枠組みです。"
-        elif state.task_type == "Incident":
-            state.working_memory["result"] = "まず再現手順と影響範囲を揃えます。ログとエラーメッセージが必要です。"
-        else:
-            state.working_memory["result"] = f"依頼を受領しました。target={state.working_memory.get('target')} を前提に次のステップを提案します。"
+        # Produce an answer/result via LLM (or stub)
+        try:
+            spec_excerpt = None
+            if isinstance(state.metadata.get("spec_excerpt"), str):
+                spec_excerpt = state.metadata.get("spec_excerpt")
+            state.working_memory["result"] = self.llm.answer(
+                state.input_text,
+                state.task_type or "Query",
+                spec_context=spec_excerpt,
+            )
+            state.metadata["llm_used"] = True
+        except LLMRateLimitError as e:
+            # Friendly, demo-oriented message (no curl needed)
+            wait_hint = "数秒待ってから再実行してください。"
+            if e.retry_after_s is not None:
+                wait_hint = f"{int(e.retry_after_s)}秒ほど待ってから再実行してください。"
+            state.working_memory["result"] = (
+                "[llm_error_fallback] OpenAI側でリクエスト制限(429)に当たりました。"
+                f" {wait_hint}（頻繁に出る場合は OpenAI の利用上限/課金/Rate Limit を確認してください）"
+            )
+            state.metadata["llm_used"] = False
+            state.metadata["llm_error"] = {
+                "type": "rate_limit",
+                "status_code": e.status_code,
+                "retry_after_s": e.retry_after_s,
+                "request_id": e.request_id,
+                "attempts": e.attempts,
+            }
+            state.violations.append(
+                Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_rate_limited"})
+            )
+        except LLMTransientError as e:
+            state.working_memory["result"] = (
+                f"[llm_error_fallback] 外部LLMが一時的に不安定です(HTTP {e.status_code})。"
+                " 少し待ってから再実行してください。"
+            )
+            state.metadata["llm_used"] = False
+            state.metadata["llm_error"] = {
+                "type": "transient",
+                "status_code": e.status_code,
+                "request_id": e.request_id,
+                "attempts": e.attempts,
+            }
+            state.violations.append(
+                Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_transient_error"})
+            )
+        except Exception as e:
+            state.working_memory["result"] = f"[llm_error_fallback] {e}"
+            state.metadata["llm_used"] = False
+            state.metadata["llm_error"] = {"type": "unknown", "message": str(e)}
+            state.violations.append(Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_error"}))
 
         state.metadata["result_type"] = "text"
         return state
@@ -122,21 +174,41 @@ class VerifyNode(BaseNode):
 class ClarifyNode(BaseNode):
     node_type = "Clarify"
 
-    def __init__(self, answer_provider: Callable[[NodeState], dict[str, Any]]):
+    def __init__(
+        self,
+        llm: LLMClient,
+        answer_provider: Optional[Callable[[NodeState], dict[str, Any]]] = None,
+    ):
+        self.llm = llm
         self.answer_provider = answer_provider
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         state.counters["clarify_attempts"] = state.counters.get("clarify_attempts", 0) + 1
-        answers = self.answer_provider(state)
-        # Merge answers into working_memory
-        for k, v in answers.items():
-            state.working_memory[k] = v
-        # Clear missing_fields violations
-        state.missing_fields = []
-        state.violations = [v for v in state.violations if v.code != "V_MISSING_FIELDS"]
-        return state
 
+        # If user answers are provided, merge and continue
+        provided = state.working_memory.pop("clarify_answers", None)
+        if isinstance(provided, dict) and provided:
+            for k, v in provided.items():
+                state.working_memory[k] = v
+            state.missing_fields = []
+            state.violations = [v for v in state.violations if v.code != "V_MISSING_FIELDS"]
+            state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
+            return state
+
+        # Otherwise: generate questions and pause
+        try:
+            state.working_memory["clarify_questions"] = self.llm.generate_clarify_questions(
+                state.input_text,
+                [mf.__dict__ for mf in state.missing_fields],
+            )
+        except Exception as e:
+            state.working_memory["clarify_questions"] = [mf.prompt for mf in state.missing_fields]
+            state.metadata["clarify_llm_error"] = str(e)
+
+        state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
+        state.violations.append(Violation(code="V_AWAITING_USER", severity=1, details={"reason": "needs_user_input"}))
+        return state
 
 class AuditNode(BaseNode):
     node_type = "Audit"
@@ -206,6 +278,10 @@ class Router:
         if _has(state, "V_EXECUTION_ERROR"):
             return "Fail"
 
+        # Awaiting user input pauses the run
+        if _has(state, "V_AWAITING_USER"):
+            return "Done"
+
         # Clarify has precedence
         if _has(state, "V_MISSING_FIELDS"):
             return "Clarify"
@@ -236,18 +312,21 @@ class GovernanceRuntime:
         self,
         store: EvidenceStore,
         project_root: Path,
-        clarify_answer_provider: Callable[[NodeState], dict[str, Any]],
+        llm_cfg: Optional[LLMConfig] = None,
+        clarify_answer_provider: Optional[Callable[[NodeState], dict[str, Any]]] = None,
     ) -> None:
         self.store = store
         self.project_root = project_root
         self.router = Router()
+        cfg = llm_cfg or LLMConfig()
+        self.llm = LLMClient(cfg)
         self.nodes: dict[NodeType, BaseNode] = {
             "Intake": IntakeNode(),
-            "Classify": ClassifyNode(),
+            "Classify": ClassifyNode(self.llm),
             "PolicyGate": PolicyGateNode(),
-            "Execute": ExecuteNode(),
+            "Execute": ExecuteNode(self.llm),
             "Verify": VerifyNode(),
-            "Clarify": ClarifyNode(clarify_answer_provider),
+            "Clarify": ClarifyNode(self.llm, clarify_answer_provider),
             "Audit": AuditNode(store, project_root),
         }
 
@@ -255,6 +334,27 @@ class GovernanceRuntime:
         trace: list[dict[str, Any]] = []
         current: NodeType = "Intake"
         status: str = "running"
+
+        # Stamp LLM config in state metadata for UI/demo transparency
+        if "llm" not in state.metadata:
+            state.metadata["llm"] = {
+                "provider": getattr(self.llm.cfg, "provider", "stub"),
+                "model": getattr(self.llm.cfg, "model", ""),
+                "base_url": getattr(self.llm.cfg, "base_url", ""),
+                "external": getattr(self.llm.cfg, "provider", "stub") != "stub",
+            }
+
+        # Load a small spec excerpt once for grounding the demo answer.
+        # This makes Demo-1 noticeably different from a generic chatbot response.
+        if "spec_excerpt" not in state.metadata:
+            try:
+                p = self.project_root / "specs" / "spec_pack" / "spec_pack.md"
+                txt = p.read_text(encoding="utf-8")
+                state.metadata["spec_excerpt"] = txt[:2500]
+                state.metadata["specs_used"] = True
+            except Exception:
+                state.metadata["spec_excerpt"] = ""
+                state.metadata["specs_used"] = False
 
         for step in range(1, max_steps + 1):
             trace.append({"step": step, "node": current})
@@ -271,7 +371,10 @@ class GovernanceRuntime:
 
             next_node = self.router.choose_next(state, current)
             if next_node == "Done":
-                status = "done"
+                if _has(state, "V_AWAITING_USER"):
+                    status = "needs_clarification"
+                else:
+                    status = "done"
                 trace.append({"step": step + 1, "node": "Done"})
                 break
             if next_node == "Fail":
@@ -285,4 +388,7 @@ class GovernanceRuntime:
 
             current = next_node
 
+        # expose LLM call counts for evidence/UI
+        state.metadata["llm_calls"] = getattr(self.llm, "calls", 0)
+        state.metadata["llm_external_calls"] = getattr(self.llm, "external_calls", 0)
         return state, trace, status

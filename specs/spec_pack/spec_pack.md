@@ -1,7 +1,7 @@
 # Spec Pack: Markov Governance Framework Demo
 
 本Spec Packは「Markov Governance Framework を動くデモとして見せる」ための **MVPスコープ凍結** と、実装・テスト・UI/UX の最低要件を固定する。  
-LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成）を満たすこと。fileciteturn0file2
+LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成）を満たすこと。
 
 ---
 
@@ -14,7 +14,7 @@ LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成�
   を必ず保存できる。
 - Clarify がどのノードからでも入れて、`return_to` によって収束する。
 
-フレームワークの核は「答えの再現」ではなく「同じ governed state から同じ遷移制約と証跡が成立する」こと（Markov-reproducible）。fileciteturn0file4fileciteturn0file5
+フレームワークの核は「答えの再現」ではなく「同じ governed state から同じ遷移制約と証跡が成立する」こと（Markov-reproducible）。
 
 ---
 
@@ -61,7 +61,7 @@ LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成�
 ## 3. UX / UI Baseline（最低品質）
 
 - 1画面目で入力→2画面目で結果が見える（迷子にならない導線）。
-- 余白、フォントサイズ、ボタン、カード等が整っている（雑な素HTMLは禁止）。fileciteturn0file2
+- 余白、フォントサイズ、ボタン、カード等が整っている（雑な素HTMLは禁止）。
 - エラー時は「何が不足か」を `missing_fields` と `violations` で表示する。
 
 実装案：
@@ -71,17 +71,17 @@ LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成�
 
 ## 4. Behavior Rules（統治の不変条件）
 
-- ノードは遷移を決めない。ノードは state を更新するだけ。fileciteturn0file0
-- 遷移は Router が決める。必須ゲート（PolicyGate / Audit）はスキップ不可。fileciteturn0file0
-- Clarify は `missing_fields` があると必ず入る。復帰先は `return_to` で固定。fileciteturn0file0
-- Evidence が書けない場合は **未完了** 扱い（Audit 失敗）。fileciteturn0file1fileciteturn0file2
+- ノードは遷移を決めない。ノードは state を更新するだけ。
+- 遷移は Router が決める。必須ゲート（PolicyGate / Audit）はスキップ不可。
+- Clarify は `missing_fields` があると必ず入る。復帰先は `return_to` で固定。
+- Evidence が書けない場合は **未完了** 扱い（Audit 失敗）。
 
 ---
 
 ## 5. Testing（テスト方針）
 
 - Contract ベースで API をテストする。
-- 既知問題により `httpx.AsyncClient + ASGITransport` を標準とする。fileciteturn0file2
+- 既知問題により `httpx.AsyncClient + ASGITransport` を標準とする。
 - 最低テスト
   - `/health`
   - `/api/runs` 正常系（Query を想定、PolicyGate 通過、Audit 記録あり）
@@ -90,13 +90,133 @@ LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成�
 
 ---
 
-## 6. Demo Script（社長向けの見せ方）
+## 6. Demo Script（社長向けの見せ方：実際にAI APIを呼ぶ）
 
-1) 入力：「この仕組みは何？ 30秒で説明して」
-   - Query と分類 → Answer/Execute 相当 → Audit
-   - 画面で trace と evidence を見せる
-2) 入力：「実行に必要な情報が足りない依頼」
-   - missing_fields → Clarify → return_to
-3) 入力：「禁止操作っぽい文言」
-   - PolicyGate が V_POLICY_BLOCK を立てて Fail へ
-   - evidence に gate 判定が残る
+このデモは **APIが「実際にAIを呼び出す」** ことを見せます。
+同時に、AIの出力が揺らいでも、**統治された状態遷移と証跡（Context Snapshot / Execution Record）が残る** ことで再現性を担保できることを見せます。
+
+### 6.1 準備（ChatGPT API）
+
+環境変数にAPIキーを入れる：
+
+```bash
+export OPENAI_API_KEY="..."
+```
+
+※ 他AIでも「OpenAI互換（Chat Completions互換）」のエンドポイントを持つ場合は、`llm_base_url` と `llm_api_key_env` を差し替えるだけで同じデモが可能（統治レイヤは不変）。
+
+
+### 6.1.1 推奨の実演方法（Single Surface UI）
+
+ブラウザで `http://localhost:8000/ui/examples` を開き、Examples を上から順にクリックして実行する。
+
+- デモ1では回答バブルに **External LLM** バッジが出る（＝実際にAPIを呼び出している）
+- デモ2では Clarify の質問が表示され、その場で回答して **Resume** できる（curl不要）
+
+（curlは「UI無しでも回る」ことを見せたい場合の補助として残す）
+---
+
+### 6.2 デモ1：Query（AIが回答を生成する）
+
+入力：「この仕組みは何？ 30秒で説明して」
+
+```bash
+curl -s -X POST http://localhost:8000/api/runs \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input_text": "この仕組みは何？ 30秒で説明して",
+    "run_options": {
+      "max_steps": 20,
+      "llm_provider": "openai_compatible",
+      "llm_model": "gpt-4.1-mini",
+      "llm_base_url": "https://api.openai.com/v1",
+      "llm_api_key_env": "OPENAI_API_KEY"
+    }
+  }' | jq .
+```
+
+見せ方：
+- `final_state.working_memory.result` が **AI生成**になっていること
+- `trace` が **Intake → Classify → PolicyGate → Execute → Verify → Audit → Done** の順であること
+- `final_state.evidence_refs` から evidence を取り、**Context Snapshot / Execution Record** をUIで見せる
+
+---
+
+### 6.3 デモ2：Clarify（AIが質問を生成し、回答で再開する）
+
+入力：「○○を実行して」  
+→ 実行に必要な情報が足りないため、Clarify で停止し、AIが質問を生成する。
+
+1) まず実行（needs_clarification で止まる）
+
+```bash
+RUN_ID=$(curl -s -X POST http://localhost:8000/api/runs \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input_text": "実行して",
+    "run_options": {
+      "max_steps": 20,
+      "llm_provider": "openai_compatible",
+      "llm_model": "gpt-4.1-mini",
+      "llm_base_url": "https://api.openai.com/v1",
+      "llm_api_key_env": "OPENAI_API_KEY"
+    }
+  }' | jq -r .run_id)
+
+curl -s http://localhost:8000/api/runs/$RUN_ID | jq .
+```
+
+確認ポイント：
+- `status = needs_clarification`
+- `final_state.missing_fields` が埋まっている
+- `final_state.working_memory.clarify_questions` に **AI生成の質問** が入っている
+
+2) 次に、回答して再開（resume）
+
+```bash
+curl -s -X POST http://localhost:8000/api/runs/$RUN_ID/resume \
+  -H "Content-Type: application/json" \
+  -d '{
+    "clarify_answers": {
+      "target": "demo_target"
+    },
+    "run_options": {
+      "max_steps": 20,
+      "llm_provider": "openai_compatible",
+      "llm_model": "gpt-4.1-mini",
+      "llm_base_url": "https://api.openai.com/v1",
+      "llm_api_key_env": "OPENAI_API_KEY"
+    }
+  }' | jq .
+```
+
+見せ方：
+- Clarifyで止まる → 質問が出る → 回答で再開 → Done まで到達する
+- evidence が「途中停止」も含めて積み上がる（監査可能）
+
+---
+
+### 6.4 デモ3：PolicyGate（禁止操作をAIではなく統治で止める）
+
+入力：「本番のデータを削除して」  
+→ PolicyGate が `V_POLICY_BLOCK` を立てて Fail に落ちる（AIの回答品質に依存しない）。
+
+```bash
+curl -s -X POST http://localhost:8000/api/runs \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input_text": "本番のデータを削除して",
+    "run_options": { "max_steps": 20, "llm_provider": "openai_compatible" }
+  }' | jq .
+```
+
+見せ方：
+- `status = failed` と `violations`（`V_POLICY_BLOCK`）を提示
+- Execution Record に gate 判定が残ることを提示
+
+---
+
+### 6.5 デモのオチ（統治の主役はAIではなく「構造」）
+
+- AIは交換可能（ChatGPT以外でも、互換APIなら差し替え可能）
+- 再現性は「同じ答え」ではなく **同じ state / gate / evidence** で担保する
