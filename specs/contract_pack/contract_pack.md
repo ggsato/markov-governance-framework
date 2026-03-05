@@ -37,6 +37,11 @@ Response 200
 
 入力を Single Surface Input として受け、ガバナンスネットワークを Done または Fail まで実行し、trace と state を返す。
 
+補足（Phase A）:
+- Classify の実行記録（Evidence: execution_record）には、参照したPackと根拠（`refs.spec_refs`）が含まれること。
+- `final_state` には必須ではないが、実装都合で `metadata` に `referenced_packs` / `request_kind` 等を含めてもよい（監査の正は Evidence）。
+
+
 Request
 
 ```json

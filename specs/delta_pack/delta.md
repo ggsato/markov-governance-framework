@@ -1,43 +1,57 @@
 # Delta Pack（今回の差分）
 
-## ■ なぜ変更したのか
+対象: 2026-03-05 / Triage Findings F-0001（Phase A）
 
-- AI統治デモなのに、AI APIを呼ばないためインパクトが弱い。
-- Intake が「固定プロトコル入力」しか扱えず、Clarify が質問生成できない（対話I/Fとして成立しない）。
-- 社長向けデモ（Spec Pack 6章）を「実際にAIを呼ぶ」形にし、さらに **他AIにも差し替え可能**（統治の上位性）を見せたい。
+---
 
-------------------------------------------------------------------------
+## ■ なぜ変更したのか（Background）
 
-## ■ 何を変更したか（Delta）
+Single Surface Input の出力が「specs を根拠にした回答」にならず、LLM のドメイン推測に引っ張られて一貫性が落ちる。
+その結果、デモとして
 
-1. Spec Pack
-   - 6. Demo Script を実際の API 呼び出し手順（curl）に更新
-   - Clarify を「AIが質問生成 → 回答で再開（resume）」の2段に変更
+- どの Spec Pack を参照したのか
+- どの箇所を根拠にしたのか
+- 操作要求なら Contract（該当API）を確認したのか / 不足情報を Clarify で回収したのか
 
-2. Contract Pack
-   - Run API の run_options を LLM設定（provider/model/base_url/api_key_env）に更新
-   - Clarify停止後に続行する `POST /api/runs/{run_id}/resume` を追加
+が追えない。
 
-3. Runtime（実装）
-   - LLM Provider 抽象（stub / openai_compatible）を追加し、Execute / Classify / Clarify で実際にAI APIを呼べるようにする
-   - Clarify は「質問生成して停止」できるようにし、ユーザー回答で再開できるようにする
+---
 
-------------------------------------------------------------------------
+## ■ 何を変更するか（Delta）
+
+### 1) Spec-driven assistant（Phase A）
+
+Classify 後に以下を追加する（新ノード追加ではなく **既存Classifyの責務拡張**でよい）。
+
+- intent_type を固定セットで確定：`Query | Request | Incident | Command`
+- Request の場合は `request_kind: action | info` を必ず確定（既存の `LLMClient.classify_intent_details` を利用）
+- **specルーティング**：intent（+ request_kind）から参照Pack集合（referenced_packs）を決定（規則は spec_pack.md に明文化）
+- **内部Spec照会**：referenced_packs の範囲で「見出しチャンク検索」を行い、根拠ポインタ `spec_refs` を生成
+
+### 2) Evidence（根拠の保持）
+
+- UIの結果表示は肥大化させない（根拠確認は Evidence JSON で行う）
+- execution_record に以下を残す（監査の正）
+  - `refs.spec_refs`（Pack path + section anchor）
+  - `refs.referenced_packs`（参照Pack集合。スキーマ外の拡張フィールドとして追加可）
+
+（注）Phase B（起動時コンパイル/索引常備）は本deltaでは非対象。
+
+---
 
 ## ■ 触ってはいけない領域（Non-target）
 
-- Evidence スキーマ（Context Snapshot / Execution Record）の互換性を壊さない
-- PolicyGate の「禁止操作はAIではなく統治で止める」方針は維持
-- UI/UX の大規模改修（今回の差分はデモの筋を強くする範囲に限定）
+- Evidence スキーマの互換性は壊さない（拡張は可だが既存フィールドを削除/改名しない）
+- Router の「必須ゲート（PolicyGate/Audit）をスキップしない」原則は維持
+- UI/UX の大規模改修はしない（Evidenceリンクで確認できればよい）
 
-------------------------------------------------------------------------
+---
 
 ## ■ 受け入れ基準（Acceptance Criteria）
 
-- Query 入力で、LLM（openai_compatible）が生成した `result` が返る
-- Request 入力で missing_fields が発生した場合：
-  - status が `needs_clarification` で止まり
-  - `working_memory.clarify_questions` にAI生成の質問が入る
-  - resume API で回答を渡すと Done まで到達する
-- 禁止操作入力で PolicyGate が `V_POLICY_BLOCK` を立て、Fail へ落ちる
-- evidence に context snapshot と execution records が保存され、UI または API で参照できる
+1. Classify の execution_record に `refs.spec_refs` が含まれる
+   - 形式: `specs/<pack>/...md#<section-anchor>` または同等に一意に特定できる表現
+2. Classify の execution_record に `refs.referenced_packs` が含まれる（拡張で可）
+3. spec_pack.md に specルーティング規則が明文化され、実装がそれに準拠している
+4. UIは「Evidenceリンク」から上記フィールドを確認できる（結果本文に長文を埋め込まない）
+5. 自動テストで最低1件、Query入力に対して spec_refs が生成されることを検証する

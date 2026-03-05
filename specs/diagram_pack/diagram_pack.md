@@ -29,7 +29,22 @@
 - evidence_refs
 - ext
 
-詳細は framework draft の NodeState v0 に準拠する。fileciteturn0file0
+詳細は framework draft の NodeState v0 に準拠する。
+
+
+### 2.2 Intent / Spec reference（Phase A）
+
+- `intent_type`: `Query | Request | Incident | Command`（固定）
+- `request_kind`: `action | info`（intent_type が Request のとき必須）
+- `referenced_packs`: Classify が決定した参照Pack集合（例: `spec_pack`, `diagram_pack` ...）
+- `spec_refs`: 内部Spec照会が生成した根拠ポインタ（Pack path + section anchor）
+
+保存場所（推奨）:
+- `NodeState.working_memory.intent_details`
+- `NodeState.working_memory.referenced_packs`
+- `NodeState.metadata.spec_refs`
+- Evidence（execution_record.refs.spec_refs）にも必ず残す
+fileciteturn0file0
 
 ---
 

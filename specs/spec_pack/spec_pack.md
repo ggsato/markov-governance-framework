@@ -29,6 +29,8 @@ LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成�
 - Nodes（最低セット）
   - Intake
   - Classify
+    - Spec routing（Phase A: intent→参照Pack集合の決定）
+    - 内部Spec照会（Phase A: 見出しチャンク検索で spec_refs を生成）
   - Clarify
   - PolicyGate
   - Execute
@@ -75,6 +77,28 @@ LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成�
 - 遷移は Router が決める。必須ゲート（PolicyGate / Audit）はスキップ不可。
 - Clarify は `missing_fields` があると必ず入る。復帰先は `return_to` で固定。
 - Evidence が書けない場合は **未完了** 扱い（Audit 失敗）。
+
+### 4.1 Spec-driven assistant（Phase A）
+
+Single Surface Input を「specs を権威にして答える入口」にするため、Classify 後に **specルーティング** と **内部Spec照会** を行う。
+
+- intent_type は固定：`Query | Request | Incident | Command`
+- Request は `request_kind: action | info` を必ず持つ（`LLMClient.classify_intent_details` の出力を採用）
+- specルーティング規則（intent→参照Pack集合）は **spec_pack.md に明文化**し、実装はこれに完全準拠する（推測で増やさない）
+- 内部Spec照会（spec_lookup）は、ルーティングで選ばれた Pack 群に対して「見出しチャンク単位」で検索し、**根拠ポインタ（spec_refs）**を生成する
+  - spec_refs は **Pack path + section anchor（見出しID / 見出し番号）** の形式でよい（本文の長文抜粋は必須ではない）
+- UIは結果本文を肥大化させない。根拠は **Evidence JSON**（execution_record.refs）で確認できればよい
+
+### 4.2 Spec routing table（Phase A: MVP）
+
+- Query → `spec_pack` + `diagram_pack`
+- Request (action) → `contract_pack` + `spec_pack` + `diagram_pack`
+- Request (info) → `spec_pack` + `diagram_pack`
+- Incident → `ops_pack` + `contract_pack` + `spec_pack`
+- Command → `contract_pack` + `spec_pack`
+
+（注）Phase B（起動時コンパイル/索引常備）は本deltaでは非対象。必要なら次deltaで扱う。
+
 
 ---
 
