@@ -37,6 +37,10 @@ class RunResumeRequest(BaseModel):
 RUN_STORE: dict[str, dict[str, Any]] = {}
 
 
+def _api_error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"error": {"code": code, "message": message}})
+
+
 def _clarify_answer_provider(state: NodeState) -> dict[str, Any]:
     # In demo, auto-fill a target if user didn't provide.
     # UI can later provide user input; for API-only demo we choose a deterministic value.
@@ -56,10 +60,10 @@ def _runtime(opts: RunOptions) -> GovernanceRuntime:
 
 
 @router.post("/runs")
-def create_run(req: RunCreateRequest):
+async def create_run(req: RunCreateRequest):
     input_text = (req.input_text or "").strip()
     if not input_text:
-        raise HTTPException(status_code=400, detail="input_text is required")
+        raise _api_error(400, "input_text_required", "input_text is required")
 
     run_id = "run_" + uuid.uuid4().hex[:12]
     state = NodeState(state_id="st_" + uuid.uuid4().hex[:12], input_text=input_text)
@@ -92,9 +96,9 @@ def create_run(req: RunCreateRequest):
 
 
 @router.post("/runs/{run_id}/resume")
-def resume_run(run_id: str, req: RunResumeRequest):
+async def resume_run(run_id: str, req: RunResumeRequest):
     if run_id not in RUN_STORE:
-        raise HTTPException(status_code=404, detail="run not found")
+        raise _api_error(404, "run_not_found", "run not found")
     payload = RUN_STORE[run_id]
     state: NodeState = payload["final_state"]
     # clear V_AWAITING_USER violations since user has now provided answers (even if partial)
@@ -127,9 +131,9 @@ def resume_run(run_id: str, req: RunResumeRequest):
     }
 
 @router.get("/runs/{run_id}")
-def get_run(run_id: str):
+async def get_run(run_id: str):
     if run_id not in RUN_STORE:
-        raise HTTPException(status_code=404, detail="run not found")
+        raise _api_error(404, "run_not_found", "run not found")
     payload = RUN_STORE[run_id]
     s = payload["final_state"]
     return {
@@ -153,21 +157,21 @@ def get_run(run_id: str):
 
 
 @router.get("/runs/{run_id}/evidence/context")
-def get_context(run_id: str):
+async def get_context(run_id: str):
     if run_id not in RUN_STORE:
-        raise HTTPException(status_code=404, detail="run not found")
+        raise _api_error(404, "run_not_found", "run not found")
     s: NodeState = RUN_STORE[run_id]["final_state"]
     ref = s.evidence_refs.context_snapshot_ref
     if not ref:
-        raise HTTPException(status_code=404, detail="context snapshot not found")
+        raise _api_error(404, "context_snapshot_not_found", "context snapshot not found")
     store = _runtime(RunOptions()).store
     return store.get(ref)
 
 
 @router.get("/runs/{run_id}/evidence/executions")
-def get_executions(run_id: str):
+async def get_executions(run_id: str):
     if run_id not in RUN_STORE:
-        raise HTTPException(status_code=404, detail="run not found")
+        raise _api_error(404, "run_not_found", "run not found")
     s: NodeState = RUN_STORE[run_id]["final_state"]
     store = _runtime(RunOptions()).store
     records = []
@@ -177,5 +181,6 @@ def get_executions(run_id: str):
             "execution_id": rec.get("execution_id"),
             "created_at": rec.get("created_at"),
             "node": rec.get("node"),
+            "refs": rec.get("refs", {}),
         })
     return {"run_id": run_id, "records": records}

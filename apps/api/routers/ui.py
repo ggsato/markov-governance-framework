@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from .runs import (
@@ -90,31 +90,48 @@ def _layout(title: str, body: str, *, provider: str) -> str:
         window.location.reload();
       }});
     }})();
+    (function(){{
+      const form = document.querySelector('form[data-run-form="1"]');
+      if (!form) return;
+      form.addEventListener('submit', () => {{
+        const btn = form.querySelector('button[type="submit"]');
+        if (!btn) return;
+        btn.setAttribute('disabled', 'disabled');
+        btn.classList.add('opacity-70', 'cursor-not-allowed');
+        btn.textContent = 'Processing...';
+      }});
+    }})();
   </script>
 </body>
 </html>"""
 
 
 @router.get("/", response_class=HTMLResponse)
-def index(request: Request):
+async def index(request: Request, error_message: str = ""):
     provider = _get_llm_provider_from_cookie(request)
+    error_html = (
+        f"<div class='mb-4 text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3'>{error_message}</div>"
+        if error_message
+        else ""
+    )
     body = """
 <div class='bg-white rounded-2xl shadow-sm p-5 border border-slate-200'>
-  <form method='post' action='/ui/runs'>
+  {error_html}
+  <form method='post' action='/ui/runs' data-run-form='1'>
     <label class='block text-sm font-medium mb-2'>Input</label>
     <textarea name='input_text' rows='5' class='w-full rounded-xl border border-slate-300 p-3 focus:outline-none focus:ring-2 focus:ring-blue-500' placeholder='例: この仕組みは何? 30秒で説明して'></textarea>
     <div class='mt-4 flex gap-2'>
-      <button class='px-4 py-2 rounded-xl bg-blue-600 text-white hover:bg-blue-700'>Run</button>
+      <button type='submit' class='px-4 py-2 rounded-xl bg-blue-600 text-white hover:bg-blue-700'>Run</button>
       <a class='px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200' href='/ui/examples'>Examples</a>
     </div>
   </form>
 </div>
-"""
+""".replace("{error_html}", error_html)
     return HTMLResponse(_layout("Markov Governance Demo", body, provider=provider))
 
 
 @router.get("/ui/examples", response_class=HTMLResponse)
-def examples(request: Request):
+async def examples(request: Request):
     provider = _get_llm_provider_from_cookie(request)
     items = [
         "この仕組みは何? 30秒で説明して",
@@ -132,19 +149,31 @@ def examples(request: Request):
 
 
 @router.get("/ui/run", response_class=HTMLResponse)
-def run_from_query(request: Request, text: str):
-    req = RunCreateRequest(input_text=text, run_options=_ui_run_options(request))
-    res = create_run(req)
-    return _render_result(res, request)
+async def run_from_query(request: Request, text: str):
+    try:
+        req = RunCreateRequest(input_text=text, run_options=_ui_run_options(request))
+        res = await create_run(req)
+        return _render_result(res, request)
+    except HTTPException as e:
+        msg = "実行に失敗しました。"
+        if isinstance(e.detail, dict):
+            msg = e.detail.get("error", {}).get("message", msg)
+        return await index(request, error_message=msg)
 
 
 @router.post("/ui/runs", response_class=HTMLResponse)
 async def run_from_form(request: Request):
     form = await request.form()
     text = str(form.get("input_text", ""))
-    req = RunCreateRequest(input_text=text, run_options=_ui_run_options(request))
-    res = create_run(req)
-    return _render_result(res, request)
+    try:
+        req = RunCreateRequest(input_text=text, run_options=_ui_run_options(request))
+        res = await create_run(req)
+        return _render_result(res, request)
+    except HTTPException as e:
+        msg = "実行に失敗しました。"
+        if isinstance(e.detail, dict):
+            msg = e.detail.get("error", {}).get("message", msg)
+        return await index(request, error_message=msg)
 
 
 @router.post("/ui/runs/{run_id}/resume", response_class=HTMLResponse)
@@ -159,9 +188,15 @@ async def resume_from_form(run_id: str, request: Request):
         val = str(v).strip()
         if val:
             clarify_answers[field] = val
-    req = RunResumeRequest(clarify_answers=clarify_answers, run_options=_ui_run_options(request))
-    res = resume_run(run_id, req)
-    return _render_result(res, request)
+    try:
+        req = RunResumeRequest(clarify_answers=clarify_answers, run_options=_ui_run_options(request))
+        res = await resume_run(run_id, req)
+        return _render_result(res, request)
+    except HTTPException as e:
+        msg = "再開に失敗しました。"
+        if isinstance(e.detail, dict):
+            msg = e.detail.get("error", {}).get("message", msg)
+        return await index(request, error_message=msg)
 
 
 

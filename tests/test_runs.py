@@ -8,7 +8,7 @@ async def test_create_run_query(async_client):
     data = r.json()
     assert data["run_id"].startswith("run_")
     assert data["trace"]
-    assert data["final_state"]["task_type"] in ["Query", "Incident", "Request"]
+    assert data["final_state"]["task_type"] in ["Query", "Incident", "Request", "Command"]
 
 
 @pytest.mark.anyio
@@ -23,3 +23,47 @@ async def test_evidence_endpoints(async_client):
     ex = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
     assert ex.status_code == 200
     assert ex.json()["records"]
+
+
+@pytest.mark.anyio
+async def test_clarify_and_resume(async_client):
+    create = await async_client.post("/api/runs", json={"input_text": "実行して"})
+    assert create.status_code == 200
+    payload = create.json()
+    assert payload["status"] == "needs_clarification"
+    assert payload["final_state"]["missing_fields"]
+
+    run_id = payload["run_id"]
+    resume = await async_client.post(
+        f"/api/runs/{run_id}/resume",
+        json={"clarify_answers": {"target": "demo_target"}},
+    )
+    assert resume.status_code == 200
+    resumed = resume.json()
+    assert resumed["status"] in {"done", "failed", "needs_clarification"}
+    assert resumed["final_state"]["task_type"] in ["Query", "Incident", "Request", "Command"]
+
+
+@pytest.mark.anyio
+async def test_classify_execution_has_spec_refs(async_client):
+    create = await async_client.post("/api/runs", json={"input_text": "この仕組みは何? 30秒で説明して"})
+    assert create.status_code == 200
+    run_id = create.json()["run_id"]
+
+    ex = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
+    assert ex.status_code == 200
+    records = ex.json()["records"]
+    classify = next((r for r in records if r.get("node") == "Classify"), None)
+    assert classify is not None
+    refs = classify.get("refs", {})
+    assert refs.get("spec_refs")
+    assert refs.get("referenced_packs")
+
+
+@pytest.mark.anyio
+async def test_create_run_empty_input_returns_contract_error(async_client):
+    r = await async_client.post("/api/runs", json={"input_text": ""})
+    assert r.status_code == 400
+    body = r.json()
+    assert "error" in body
+    assert body["error"]["code"] == "input_text_required"

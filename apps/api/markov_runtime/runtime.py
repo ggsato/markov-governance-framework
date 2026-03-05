@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any, Callable, Literal, Optional
 
 from .llm import LLMClient, LLMConfig, LLMRateLimitError, LLMTransientError
@@ -23,9 +23,134 @@ NodeType = Literal[
     "Done",
 ]
 
+PACK_TO_PATH: dict[str, str] = {
+    "spec_pack": "specs/spec_pack/spec_pack.md",
+    "diagram_pack": "specs/diagram_pack/diagram_pack.md",
+    "contract_pack": "specs/contract_pack/contract_pack.md",
+    "ops_pack": "specs/ops_pack/ops_pack.md",
+}
+
 
 def _has(state: NodeState, code: str) -> bool:
     return any(v.code == code for v in state.violations)
+
+
+def _route_referenced_packs(intent_type: str, request_kind: Optional[str]) -> list[str]:
+    if intent_type == "Query":
+        return ["spec_pack", "diagram_pack"]
+    if intent_type == "Request" and request_kind == "action":
+        return ["contract_pack", "spec_pack", "diagram_pack"]
+    if intent_type == "Request":
+        return ["spec_pack", "diagram_pack"]
+    if intent_type == "Incident":
+        return ["ops_pack", "contract_pack", "spec_pack"]
+    if intent_type == "Command":
+        return ["contract_pack", "spec_pack"]
+    return ["spec_pack", "diagram_pack"]
+
+
+def _slugify_heading(title: str) -> str:
+    t = title.strip().lower()
+    t = re.sub(r"[^\w\-ぁ-んァ-ン一-龠 ]+", "", t)
+    t = re.sub(r"\s+", "-", t).strip("-")
+    return t or "section"
+
+
+def _query_terms(text: str) -> list[str]:
+    terms = re.findall(r"[A-Za-z0-9_]{2,}|[ぁ-んァ-ン一-龠ー]{2,}", text.lower())
+    # Keep order while removing duplicates.
+    uniq: list[str] = []
+    seen = set()
+    for t in terms:
+        if t in seen:
+            continue
+        seen.add(t)
+        uniq.append(t)
+    return uniq
+
+
+def _build_spec_refs(project_root: Path, referenced_packs: list[str], query_text: str, limit: int = 6) -> list[str]:
+    candidates: list[tuple[int, str]] = []
+    terms = _query_terms(query_text)
+    for pack in referenced_packs:
+        rel = PACK_TO_PATH.get(pack)
+        if not rel:
+            continue
+        path = project_root / rel
+        if not path.exists():
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped.startswith("#"):
+                continue
+            heading = stripped.lstrip("#").strip()
+            if not heading:
+                continue
+            anchor = _slugify_heading(heading)
+            ref = f"{rel}#{anchor}"
+            chunk = " ".join(lines[idx : min(len(lines), idx + 8)]).lower()
+            score = 1  # keep heading refs even if no direct match
+            if terms:
+                score += sum(3 for term in terms if term in heading.lower())
+                score += sum(1 for term in terms if term in chunk)
+            candidates.append((score, ref))
+
+    if not candidates:
+        return []
+    top = sorted(candidates, key=lambda x: x[0], reverse=True)
+    refs: list[str] = []
+    for _, ref in top:
+        if ref in refs:
+            continue
+        refs.append(ref)
+        if len(refs) >= limit:
+            break
+    return refs
+
+
+def _ensure_context_snapshot(state: NodeState, store: EvidenceStore, project_root: Path) -> dict[str, Any]:
+    if not state.evidence_refs.context_snapshot_ref:
+        cs = store.build_context_snapshot(project_root, project_name="markov_governance_demo")
+        state.evidence_refs.context_snapshot_ref = store.put_context_snapshot(state.state_id, cs)
+        return cs
+    return store.get(state.evidence_refs.context_snapshot_ref)
+
+
+def _append_execution_record(
+    *,
+    state: NodeState,
+    store: EvidenceStore,
+    project_root: Path,
+    node: str,
+    plan: list[str],
+    refs: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    context = _ensure_context_snapshot(state, store, project_root)
+    idx = len(state.evidence_refs.execution_record_refs) + 1
+    er = {
+        "schema_version": "1.0",
+        "execution_id": f"ex_{idx:03d}",
+        "created_at": _now_iso(),
+        "context_snapshot_id": context["snapshot_id"],
+        "node": node,
+        "input": {"raw_text": state.input_text},
+        "classification": {"intent_type": state.task_type or "Unknown"},
+        "plan": plan,
+        "refs": refs,
+        "gate": {
+            "status": "pass" if not state.violations else "warn",
+            "checks": {
+                "vC": {"missing_fields": len(state.missing_fields)},
+                "vK": {"has_spec_refs": bool(refs.get("spec_refs"))},
+                "vO": {"evidence_written": True},
+            },
+        },
+        "result": result,
+    }
+    ref = store.put_execution_record(state.state_id, idx, er)
+    state.evidence_refs.execution_record_refs.append(ref)
 
 
 class BaseNode:
@@ -50,12 +175,15 @@ class IntakeNode(BaseNode):
 class ClassifyNode(BaseNode):
     node_type = "Classify"
 
-    def __init__(self, llm: LLMClient):
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
         self.llm = llm
+        self.store = store
+        self.project_root = project_root
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         text = state.input_text
+        request_kind: Optional[str] = None
         try:
             details = self.llm.classify_intent_details(text)
             state.task_type = details.get("label")
@@ -63,12 +191,41 @@ class ClassifyNode(BaseNode):
             # Persist the extra bit in metadata so downstream nodes can avoid keyword-hell.
             if rk in ("action", "info"):
                 state.metadata["request_kind"] = rk
+                request_kind = rk
             else:
                 state.metadata.pop("request_kind", None)
         except Exception as e:
             # fallback to deterministic stub-like classification
             state.task_type = "Query"
             state.metadata["classify_error"] = str(e)
+
+        intent_type = state.task_type if state.task_type in ("Query", "Request", "Incident", "Command") else "Query"
+        state.task_type = intent_type
+        referenced_packs = _route_referenced_packs(intent_type, request_kind)
+        spec_refs = _build_spec_refs(self.project_root, referenced_packs, text)
+        state.working_memory["intent_details"] = {"intent_type": intent_type, "request_kind": request_kind}
+        state.working_memory["referenced_packs"] = referenced_packs
+        state.metadata["referenced_packs"] = referenced_packs
+        state.metadata["spec_refs"] = spec_refs
+
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="Classify",
+            plan=["Classify intent", "Resolve referenced packs", "Lookup spec headings"],
+            refs={
+                "spec_refs": spec_refs,
+                "referenced_packs": referenced_packs,
+                "contract_refs": [],
+                "runbook_refs": [],
+            },
+            result={
+                "status": "classified",
+                "summary": f"intent={intent_type} request_kind={request_kind}",
+                "violations": [asdict(v) for v in state.violations],
+            },
+        )
 
         # clear classification violation
         state.violations = [v for v in state.violations if v.code != "V_TASK_UNCLASSIFIED"]
@@ -245,50 +402,30 @@ class AuditNode(BaseNode):
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        # Context snapshot once
-        if not state.evidence_refs.context_snapshot_ref:
-            cs = self.store.build_context_snapshot(self.project_root, project_name="markov_governance_demo")
-            ref = self.store.put_context_snapshot(state.state_id, cs)
-            state.evidence_refs.context_snapshot_ref = ref
-
-        # Execution record for this step
-        idx = len(state.evidence_refs.execution_record_refs) + 1
-        er = {
-            "schema_version": "1.0",
-            "execution_id": f"ex_{idx:03d}",
-            "created_at": _now_iso(),
-            "context_snapshot_id": self.store.get(state.evidence_refs.context_snapshot_ref)["snapshot_id"],
-            "node": "Audit",
-            "input": {"raw_text": state.input_text},
-            "classification": {"intent_type": state.task_type or "Unknown"},
-            "plan": [
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="Audit",
+            plan=[
                 "Classify intent",
                 "Apply policy gate",
                 "Execute node",
                 "Verify",
                 "Write evidence",
             ],
-            "refs": {
-                "spec_refs": ["specs/spec_pack/spec_pack.md#1-goal"],
+            refs={
+                "spec_refs": state.metadata.get("spec_refs", []),
+                "referenced_packs": state.metadata.get("referenced_packs", []),
                 "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
                 "runbook_refs": ["specs/ops_pack/runbooks.md#1-question-runbook"],
             },
-            "gate": {
-                "status": "ok" if not state.violations else "warn",
-                "checks": {
-                    "vC": {"missing_fields": len(state.missing_fields)},
-                    "vK": {"has_contract": True},
-                    "vO": {"evidence_written": True},
-                },
-            },
-            "result": {
+            result={
                 "status": "done" if not state.violations else "warn",
                 "summary": state.working_memory.get("result"),
                 "violations": [asdict(v) for v in state.violations],
             },
-        }
-        ref = self.store.put_execution_record(state.state_id, idx, er)
-        state.evidence_refs.execution_record_refs.append(ref)
+        )
         return state
 
 
@@ -348,7 +485,7 @@ class GovernanceRuntime:
         self.llm = LLMClient(cfg)
         self.nodes: dict[NodeType, BaseNode] = {
             "Intake": IntakeNode(),
-            "Classify": ClassifyNode(self.llm),
+            "Classify": ClassifyNode(self.llm, store, project_root),
             "PolicyGate": PolicyGateNode(),
             "Execute": ExecuteNode(self.llm),
             "Verify": VerifyNode(),

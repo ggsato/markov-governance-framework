@@ -61,7 +61,7 @@ class LLMClient:
         """Classify intent with one extra governance bit.
 
         Returns:
-          {"label": "Query"|"Request"|"Incident", "request_kind": "action"|"info"|None}
+          {"label": "Query"|"Request"|"Incident"|"Command", "request_kind": "action"|"info"|None}
 
         Rationale:
           We avoid keyword-hell in downstream nodes by letting the classifier
@@ -73,11 +73,12 @@ class LLMClient:
         payload = self._openai_compatible_chat_json(
             system=(
                 "You are a strict classifier in a Markov Governance demo. "
-                "Return JSON only: {\"label\": \"Query\"|\"Request\"|\"Incident\", "
+                "Return JSON only: {\"label\": \"Query\"|\"Request\"|\"Incident\"|\"Command\", "
                 "\"request_kind\": \"action\"|\"info\"|null}. "
                 "Rules: If user asks to do/update/add/execute something, label=Request and request_kind=action. "
                 "If user mainly asks for an explanation/how-to/what-is, label=Query (or label=Request with request_kind=info if borderline). "
                 "If user reports an error/bug/outage, label=Incident. "
+                "If user gives a direct operation order (imperative command), label=Command. "
                 "No extra keys, no prose."
             ),
             user=f"Text: {text}\nReturn JSON.",
@@ -85,7 +86,7 @@ class LLMClient:
 
         label = payload.get("label")
         rk = payload.get("request_kind")
-        if isinstance(label, str) and label in ("Query", "Request", "Incident"):
+        if isinstance(label, str) and label in ("Query", "Request", "Incident", "Command"):
             if label == "Request" and rk not in ("action", "info", None):
                 rk = None
             if label != "Request":
@@ -94,10 +95,10 @@ class LLMClient:
 
         # Fallback: plain text label
         raw = self._openai_compatible_chat_text(
-            system="Return ONLY one token: Query or Request or Incident.",
+            system="Return ONLY one token: Query or Request or Incident or Command.",
             user=f"Text: {text}\nLabel:",
         ).strip()
-        if raw in ("Query", "Request", "Incident"):
+        if raw in ("Query", "Request", "Incident", "Command"):
             if raw == "Request":
                 rk2 = "action"
                 if any(k in text for k in ["?", "？", "とは", "方法", "どう", "なぜ"]):
@@ -173,6 +174,8 @@ class LLMClient:
     def _stub_classify_details(self, text: str) -> dict[str, Any]:
         if any(k in text for k in ["障害", "バグ", "落ちる", "エラー"]):
             return {"label": "Incident", "request_kind": None}
+        if any(k in text for k in ["しろ", "せよ", "今すぐ", "停止", "起動コマンド"]):
+            return {"label": "Command", "request_kind": None}
         if any(k in text for k in ["やって", "実行", "作って", "変更", "追加", "登録", "申請", "更新"]):
             rk = "info" if any(k in text for k in ["?", "？", "とは", "方法", "どう", "なぜ"]) else "action"
             return {"label": "Request", "request_kind": rk}
