@@ -97,6 +97,8 @@ def resume_run(run_id: str, req: RunResumeRequest):
         raise HTTPException(status_code=404, detail="run not found")
     payload = RUN_STORE[run_id]
     state: NodeState = payload["final_state"]
+    # clear V_AWAITING_USER violations since user has now provided answers (even if partial)
+    state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
     # attach answers then rerun
     state.working_memory["clarify_answers"] = req.clarify_answers or {}
     rt = _runtime(req.run_options)

@@ -57,7 +57,14 @@ class ClassifyNode(BaseNode):
         state.counters["node_visits"] += 1
         text = state.input_text
         try:
-            state.task_type = self.llm.classify_intent(text)
+            details = self.llm.classify_intent_details(text)
+            state.task_type = details.get("label")
+            rk = details.get("request_kind")
+            # Persist the extra bit in metadata so downstream nodes can avoid keyword-hell.
+            if rk in ("action", "info"):
+                state.metadata["request_kind"] = rk
+            else:
+                state.metadata.pop("request_kind", None)
         except Exception as e:
             # fallback to deterministic stub-like classification
             state.task_type = "Query"
@@ -90,12 +97,14 @@ class ExecuteNode(BaseNode):
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        # If request-like, require a target field for demo
-        if state.task_type == "Request" and "target" not in state.working_memory:
+        # If action-ish request, require a target field for demo.
+        # This prevents demo1 (info-ish) from falling into Clarify just because it's classified as Request.
+        request_kind = state.metadata.get("request_kind")
+        if state.task_type == "Request" and request_kind == "action" and "target" not in state.working_memory:
             state.missing_fields = [
                 MissingField(
                     path="/operation/target",
-                    prompt="対象は何ですか",
+                    prompt="何を実行しますか（例：経費精算の明細追加）",
                     type="string",
                     required=True,
                 )
@@ -104,13 +113,30 @@ class ExecuteNode(BaseNode):
             state.violations.append(Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1}))
             return state
 
+        # If a target exists, include it in the execution context so the LLM can respond consistently.
+        target = state.working_memory.get("target")
+        if state.task_type == "Request" and request_kind == "action" and isinstance(target, str) and target.strip():
+            state.working_memory.setdefault("operation", {})
+            if isinstance(state.working_memory["operation"], dict):
+                state.working_memory["operation"].update(
+                    {
+                        "type": "demo_action",
+                        "target": target.strip(),
+                        "raw_request": state.input_text,
+                    }
+                )
+
         # Produce an answer/result via LLM (or stub)
         try:
             spec_excerpt = None
             if isinstance(state.metadata.get("spec_excerpt"), str):
                 spec_excerpt = state.metadata.get("spec_excerpt")
+            # Provide a minimal structured context in the user text.
+            user_text = state.input_text
+            if isinstance(target, str) and target.strip():
+                user_text = f"{state.input_text}\nTarget: {target.strip()}"
             state.working_memory["result"] = self.llm.answer(
-                state.input_text,
+                user_text,
                 state.task_type or "Query",
                 spec_context=spec_excerpt,
             )
