@@ -41,6 +41,11 @@ Response 200
 - Classify の実行記録（Evidence: execution_record）には、参照したPackと根拠（`refs.spec_refs`）が含まれること。
 - `final_state` には必須ではないが、実装都合で `metadata` に `referenced_packs` / `request_kind` 等を含めてもよい（監査の正は Evidence）。
 
+補足（Request fail-closed）:
+- Request(action) は **Contractにより「実行可能」と判定できるまで** `needs_clarification` を返す。
+- `missing_fields` は **Contract駆動で算出**され、推測で埋めない。
+- `return_to` は `FeasibilityCheck` を返す（Clarify後は必ず充足チェックに戻る）。
+
 
 Request
 
@@ -95,7 +100,7 @@ Response 200  Clarify needed
     "missing_fields": [
       {"path": "/operation/target", "prompt": "対象は何ですか", "type": "string", "required": true, "enum": null, "validator": null}
     ],
-    "return_to": "Execute"
+    "return_to": "FeasibilityCheck"
   },
   "trace": [
     {"step": 1, "node": "Intake"},
@@ -168,6 +173,7 @@ Response 404
 - AC-02 Evidence context が取得でき、snapshot_id が存在する
 - AC-03 executions が1件以上返る
 - AC-04 Clarify ケースで missing_fields が返る
+- AC-05 Request(action) で必須スロット未充足のとき、status が needs_clarification になり、return_to が FeasibilityCheck になる
 
 
 ### 2.3 POST /api/runs/{run_id}/resume

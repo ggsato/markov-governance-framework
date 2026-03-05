@@ -41,12 +41,6 @@ def _api_error(status_code: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status_code, detail={"error": {"code": code, "message": message}})
 
 
-def _clarify_answer_provider(state: NodeState) -> dict[str, Any]:
-    # In demo, auto-fill a target if user didn't provide.
-    # UI can later provide user input; for API-only demo we choose a deterministic value.
-    return {"target": "demo_target"}
-
-
 def _runtime(opts: RunOptions) -> GovernanceRuntime:
     project_root = Path(__file__).resolve().parents[3]  # .../project
     store = EvidenceStore(base_dir=str(project_root / "evidence"))
@@ -56,7 +50,7 @@ def _runtime(opts: RunOptions) -> GovernanceRuntime:
         api_key_env=opts.llm_api_key_env,
         base_url=opts.llm_base_url,
     )
-    return GovernanceRuntime(store=store, project_root=project_root, llm_cfg=llm_cfg, clarify_answer_provider=_clarify_answer_provider)
+    return GovernanceRuntime(store=store, project_root=project_root, llm_cfg=llm_cfg)
 
 
 @router.post("/runs")
@@ -125,7 +119,6 @@ async def resume_run(run_id: str, req: RunResumeRequest):
                 "context_snapshot_ref": final_state.evidence_refs.context_snapshot_ref,
                 "execution_record_refs": final_state.evidence_refs.execution_record_refs,
             },
-            "working_memory": final_state.working_memory,
         },
         "trace": trace,
     }

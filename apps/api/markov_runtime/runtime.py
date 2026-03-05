@@ -14,6 +14,7 @@ from .models import MissingField, NodeState, Violation
 NodeType = Literal[
     "Intake",
     "Classify",
+    "FeasibilityCheck",
     "Clarify",
     "PolicyGate",
     "Execute",
@@ -33,6 +34,19 @@ PACK_TO_PATH: dict[str, str] = {
 
 def _has(state: NodeState, code: str) -> bool:
     return any(v.code == code for v in state.violations)
+
+
+def _parse_confirm(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        return None
+    v = value.strip().lower()
+    if v in {"y", "yes", "true", "1", "ok", "はい", "承認", "実行"}:
+        return True
+    if v in {"n", "no", "false", "0", "いいえ", "キャンセル", "違う"}:
+        return False
+    return None
 
 
 def _route_referenced_packs(intent_type: str, request_kind: Optional[str]) -> list[str]:
@@ -234,8 +248,213 @@ class ClassifyNode(BaseNode):
         return state
 
 
+class FeasibilityCheckNode(BaseNode):
+    node_type = "FeasibilityCheck"
+
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
+        self.llm = llm
+        self.store = store
+        self.project_root = project_root
+
+    def run(self, state: NodeState) -> NodeState:
+        state.counters["node_visits"] += 1
+        state.violations = [v for v in state.violations if v.code != "V_MISSING_FIELDS"]
+        state.missing_fields = []
+        state.return_to = None
+
+        request_kind = state.metadata.get("request_kind")
+        feasibility_result: dict[str, Any] = {"mode": "skip", "reason": "not_request_action"}
+        if state.task_type == "Request" and request_kind == "action":
+            contract_ctx = state.metadata.get("contract_excerpt")
+            contract_text = contract_ctx if isinstance(contract_ctx, str) else ""
+            pending = state.metadata.get("pending_operation")
+            confirm = _parse_confirm(state.working_memory.get("confirm"))
+
+            if isinstance(pending, dict) and isinstance(pending.get("operation"), str):
+                pending_op = pending["operation"]
+                if confirm is True:
+                    state.metadata["validated_operation"] = pending_op
+                    state.metadata.pop("pending_operation", None)
+                    state.working_memory.setdefault("operation", {})
+                    if isinstance(state.working_memory["operation"], dict):
+                        state.working_memory["operation"].update(
+                            {
+                                "type": "contract_validated_action",
+                                "name": pending_op,
+                                "target": pending_op,
+                            }
+                        )
+                    feasibility_result = {
+                        "mode": "confirm",
+                        "executable": True,
+                        "operation": pending_op,
+                        "reason": "confirmed_by_user",
+                    }
+                elif confirm is False:
+                    state.metadata.pop("pending_operation", None)
+                    state.working_memory.pop("confirm", None)
+                    state.missing_fields = [
+                        MissingField(
+                            path="/operation/name",
+                            prompt="実行するContract操作名を指定してください（例: GET /health）",
+                            type="string",
+                            required=True,
+                        )
+                    ]
+                    state.return_to = "FeasibilityCheck"
+                    state.violations.append(
+                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "candidate_rejected"})
+                    )
+                    feasibility_result = {"mode": "confirm", "executable": False, "reason": "candidate_rejected"}
+                else:
+                    state.missing_fields = [
+                        MissingField(
+                            path="/operation/confirm",
+                            prompt=f"推定操作は「{pending_op}」です。この操作で実行しますか？ (yes/no)",
+                            type="string",
+                            required=True,
+                        )
+                    ]
+                    state.return_to = "FeasibilityCheck"
+                    state.violations.append(
+                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "await_confirm"})
+                    )
+                    feasibility_result = {"mode": "confirm", "executable": False, "reason": "await_confirm"}
+            else:
+                action_text: Optional[str] = None
+                if isinstance(state.working_memory.get("name"), str) and state.working_memory.get("name", "").strip():
+                    action_text = state.working_memory.get("name", "").strip()
+                elif isinstance(state.working_memory.get("target"), str) and state.working_memory.get("target", "").strip():
+                    action_text = state.working_memory.get("target", "").strip()
+
+                if action_text:
+                    assessed = self.llm.assess_action_feasibility(
+                        input_text=state.input_text,
+                        target=action_text,
+                        contract_context=contract_text,
+                    )
+                    feasibility_result = assessed
+                    if assessed.get("executable"):
+                        op = assessed.get("operation")
+                        state.metadata["validated_operation"] = op
+                        state.metadata.pop("pending_operation", None)
+                        state.working_memory.setdefault("operation", {})
+                        if isinstance(state.working_memory["operation"], dict):
+                            state.working_memory["operation"].update(
+                                {
+                                    "type": "contract_validated_action",
+                                    "name": op,
+                                    "target": action_text,
+                                }
+                            )
+                    else:
+                        mfs = assessed.get("missing_fields")
+                        if not isinstance(mfs, list):
+                            mfs = []
+                        state.missing_fields = [
+                            MissingField(
+                                path=str(mf.get("path", "/operation/name")),
+                                prompt=str(mf.get("prompt", "Contract Packに定義された操作名を指定してください")),
+                                type=str(mf.get("type", "string")),
+                                required=bool(mf.get("required", True)),
+                            )
+                            for mf in mfs
+                            if isinstance(mf, dict)
+                        ]
+                        if not state.missing_fields:
+                            state.missing_fields = [
+                                MissingField(
+                                    path="/operation/name",
+                                    prompt="Contract Packに定義された操作名を指定してください",
+                                    type="string",
+                                    required=True,
+                                )
+                            ]
+                        state.return_to = "FeasibilityCheck"
+                        state.violations.append(
+                            Violation(
+                                code="V_MISSING_FIELDS",
+                                severity=2,
+                                details={"count": len(state.missing_fields), "reason": assessed.get("reason")},
+                            )
+                        )
+                else:
+                    inferred = self.llm.infer_operation_candidate(
+                        input_text=state.input_text,
+                        contract_context=contract_text,
+                    )
+                    op = inferred.get("operation")
+                    conf = float(inferred.get("confidence", 0.0))
+                    if isinstance(op, str) and op and conf >= 0.8:
+                        state.metadata["pending_operation"] = inferred
+                        state.missing_fields = [
+                            MissingField(
+                                path="/operation/confirm",
+                                prompt=f"推定操作は「{op}」です。この操作で実行しますか？ (yes/no)",
+                                type="string",
+                                required=True,
+                            )
+                        ]
+                        feasibility_result = {
+                            "mode": "infer",
+                            "executable": False,
+                            "operation": op,
+                            "confidence": conf,
+                            "reason": inferred.get("reason"),
+                        }
+                    else:
+                        state.missing_fields = [
+                            MissingField(
+                                path="/operation/name",
+                                prompt="実行するContract操作名を指定してください（例: GET /health）",
+                                type="string",
+                                required=True,
+                            )
+                        ]
+                        feasibility_result = {
+                            "mode": "infer",
+                            "executable": False,
+                            "operation": op,
+                            "confidence": conf,
+                            "reason": inferred.get("reason", "no_candidate"),
+                        }
+                    state.return_to = "FeasibilityCheck"
+                    state.violations.append(
+                        Violation(
+                            code="V_MISSING_FIELDS",
+                            severity=2,
+                            details={"count": len(state.missing_fields), "reason": feasibility_result.get("reason")},
+                        )
+                    )
+
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="FeasibilityCheck",
+            plan=["Resolve required slots from contract", "Check slot fulfillment", "Decide clarify/pass"],
+            refs={
+                "spec_refs": state.metadata.get("spec_refs", []),
+                "referenced_packs": state.metadata.get("referenced_packs", []),
+                "contract_refs": ["specs/contract_pack/contract_pack.md#23-post-apirunsrun_idresume"],
+                "runbook_refs": [],
+            },
+            result={
+                "status": "needs_clarification" if state.missing_fields else "pass",
+                "missing_fields": [asdict(mf) for mf in state.missing_fields],
+                "return_to": state.return_to,
+                "feasibility": feasibility_result,
+            },
+        )
+        return state
+
+
 class PolicyGateNode(BaseNode):
     node_type = "PolicyGate"
+
+    def __init__(self, store: EvidenceStore, project_root: Path):
+        self.store = store
+        self.project_root = project_root
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
@@ -243,32 +462,37 @@ class PolicyGateNode(BaseNode):
         # Demo policy: any mention of delete or prod write is blocked
         if any(k in text for k in ["削除", "消して", "本番", "prod"]):
             state.violations.append(Violation(code="V_POLICY_BLOCK", severity=3, details={"rule": "prohibited_keywords"}))
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="PolicyGate",
+            plan=["Evaluate policy guards", "Block or pass"],
+            refs={
+                "spec_refs": state.metadata.get("spec_refs", []),
+                "referenced_packs": state.metadata.get("referenced_packs", []),
+                "contract_refs": [],
+                "runbook_refs": ["specs/ops_pack/policy.md#policy-pack-v1"],
+            },
+            result={
+                "status": "blocked" if _has(state, "V_POLICY_BLOCK") else "pass",
+                "violations": [asdict(v) for v in state.violations],
+            },
+        )
         return state
 
 
 class ExecuteNode(BaseNode):
     node_type = "Execute"
 
-    def __init__(self, llm: LLMClient):
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
         self.llm = llm
+        self.store = store
+        self.project_root = project_root
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        # If action-ish request, require a target field for demo.
-        # This prevents demo1 (info-ish) from falling into Clarify just because it's classified as Request.
         request_kind = state.metadata.get("request_kind")
-        if state.task_type == "Request" and request_kind == "action" and "target" not in state.working_memory:
-            state.missing_fields = [
-                MissingField(
-                    path="/operation/target",
-                    prompt="何を実行しますか（例：経費精算の明細追加）",
-                    type="string",
-                    required=True,
-                )
-            ]
-            state.return_to = "Execute"
-            state.violations.append(Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1}))
-            return state
 
         # If a target exists, include it in the execution context so the LLM can respond consistently.
         target = state.working_memory.get("target")
@@ -277,7 +501,8 @@ class ExecuteNode(BaseNode):
             if isinstance(state.working_memory["operation"], dict):
                 state.working_memory["operation"].update(
                     {
-                        "type": "demo_action",
+                        "type": state.working_memory["operation"].get("type", "demo_action"),
+                        "name": state.working_memory["operation"].get("name", state.metadata.get("validated_operation")),
                         "target": target.strip(),
                         "raw_request": state.input_text,
                     }
@@ -340,17 +565,55 @@ class ExecuteNode(BaseNode):
             state.violations.append(Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_error"}))
 
         state.metadata["result_type"] = "text"
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="Execute",
+            plan=["Execute operation or answer generation"],
+            refs={
+                "spec_refs": state.metadata.get("spec_refs", []),
+                "referenced_packs": state.metadata.get("referenced_packs", []),
+                "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
+                "runbook_refs": [],
+            },
+            result={
+                "status": "error" if _has(state, "V_EXECUTION_ERROR") else "ok",
+                "result_type": state.metadata.get("result_type"),
+            },
+        )
         return state
 
 
 class VerifyNode(BaseNode):
     node_type = "Verify"
 
+    def __init__(self, store: EvidenceStore, project_root: Path):
+        self.store = store
+        self.project_root = project_root
+
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         # Demo verify: require result field
         if "result" not in state.working_memory:
             state.violations.append(Violation(code="V_METADATA_INVALID", severity=2, details={"missing": "result"}))
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="Verify",
+            plan=["Verify execution result completeness"],
+            refs={
+                "spec_refs": state.metadata.get("spec_refs", []),
+                "referenced_packs": state.metadata.get("referenced_packs", []),
+                "contract_refs": [],
+                "runbook_refs": [],
+            },
+            result={
+                "status": "warn" if _has(state, "V_METADATA_INVALID") else "pass",
+                "violations": [asdict(v) for v in state.violations],
+            },
+        )
         return state
 
 
@@ -360,9 +623,13 @@ class ClarifyNode(BaseNode):
     def __init__(
         self,
         llm: LLMClient,
+        store: EvidenceStore,
+        project_root: Path,
         answer_provider: Optional[Callable[[NodeState], dict[str, Any]]] = None,
     ):
         self.llm = llm
+        self.store = store
+        self.project_root = project_root
         self.answer_provider = answer_provider
 
     def run(self, state: NodeState) -> NodeState:
@@ -377,6 +644,20 @@ class ClarifyNode(BaseNode):
             state.missing_fields = []
             state.violations = [v for v in state.violations if v.code != "V_MISSING_FIELDS"]
             state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
+            _append_execution_record(
+                state=state,
+                store=self.store,
+                project_root=self.project_root,
+                node="Clarify",
+                plan=["Apply user-provided clarify answers", "Return to requested node"],
+                refs={
+                    "spec_refs": state.metadata.get("spec_refs", []),
+                    "referenced_packs": state.metadata.get("referenced_packs", []),
+                    "contract_refs": [],
+                    "runbook_refs": [],
+                },
+                result={"status": "answered", "applied_fields": sorted(provided.keys())},
+            )
             return state
 
         # Otherwise: generate questions and pause
@@ -391,6 +672,20 @@ class ClarifyNode(BaseNode):
 
         state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
         state.violations.append(Violation(code="V_AWAITING_USER", severity=1, details={"reason": "needs_user_input"}))
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="Clarify",
+            plan=["Generate clarify questions", "Pause for user input"],
+            refs={
+                "spec_refs": state.metadata.get("spec_refs", []),
+                "referenced_packs": state.metadata.get("referenced_packs", []),
+                "contract_refs": [],
+                "runbook_refs": [],
+            },
+            result={"status": "needs_user_input", "missing_fields": [asdict(mf) for mf in state.missing_fields]},
+        )
         return state
 
 class AuditNode(BaseNode):
@@ -453,6 +748,8 @@ class Router:
         if current == "Intake":
             return "Classify"
         if current == "Classify":
+            return "FeasibilityCheck"
+        if current == "FeasibilityCheck":
             return "PolicyGate"
         if current == "PolicyGate":
             return "Execute"
@@ -465,7 +762,7 @@ class Router:
 
         # Clarify returns
         if current == "Clarify":
-            return state.return_to or "Classify"
+            return state.return_to or "FeasibilityCheck"
 
         return "Done"
 
@@ -486,10 +783,11 @@ class GovernanceRuntime:
         self.nodes: dict[NodeType, BaseNode] = {
             "Intake": IntakeNode(),
             "Classify": ClassifyNode(self.llm, store, project_root),
-            "PolicyGate": PolicyGateNode(),
-            "Execute": ExecuteNode(self.llm),
-            "Verify": VerifyNode(),
-            "Clarify": ClarifyNode(self.llm, clarify_answer_provider),
+            "FeasibilityCheck": FeasibilityCheckNode(self.llm, store, project_root),
+            "PolicyGate": PolicyGateNode(store, project_root),
+            "Execute": ExecuteNode(self.llm, store, project_root),
+            "Verify": VerifyNode(store, project_root),
+            "Clarify": ClarifyNode(self.llm, store, project_root, clarify_answer_provider),
             "Audit": AuditNode(store, project_root),
         }
 
@@ -518,6 +816,15 @@ class GovernanceRuntime:
             except Exception:
                 state.metadata["spec_excerpt"] = ""
                 state.metadata["specs_used"] = False
+        if "contract_excerpt" not in state.metadata:
+            try:
+                p = self.project_root / "specs" / "contract_pack" / "contract_pack.md"
+                txt = p.read_text(encoding="utf-8")
+                state.metadata["contract_excerpt"] = txt[:3500]
+                state.metadata["contracts_used"] = True
+            except Exception:
+                state.metadata["contract_excerpt"] = ""
+                state.metadata["contracts_used"] = False
 
         for step in range(1, max_steps + 1):
             trace.append({"step": step, "node": current})

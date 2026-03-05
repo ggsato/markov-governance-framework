@@ -64,6 +64,7 @@ class Router
 class IntakeNode
 class ClassifyNode
 class ClarifyNode
+class FeasibilityCheckNode
 class PolicyGateNode
 class ExecuteNode
 class VerifyNode
@@ -72,6 +73,7 @@ class AuditNode
 BaseNode <|-- IntakeNode
 BaseNode <|-- ClassifyNode
 BaseNode <|-- ClarifyNode
+BaseNode <|-- FeasibilityCheckNode
 BaseNode <|-- PolicyGateNode
 BaseNode <|-- ExecuteNode
 BaseNode <|-- VerifyNode
@@ -95,6 +97,7 @@ direction LR
 state Start
 state Intake
 state Classify
+state FeasibilityCheck
 state Clarify
 state PolicyGate
 state Execute
@@ -106,18 +109,21 @@ state Fail
 Start --> Intake
 Intake --> Classify
 
-Classify --> PolicyGate
+Classify --> FeasibilityCheck
+FeasibilityCheck --> PolicyGate
 PolicyGate --> Execute
 Execute --> Verify
 Verify --> Audit
 Audit --> Done
 
 Classify --> Clarify
+FeasibilityCheck --> Clarify
 PolicyGate --> Clarify
 Execute --> Clarify
 Verify --> Clarify
 
 Clarify --> Classify
+Clarify --> FeasibilityCheck
 Clarify --> PolicyGate
 Clarify --> Execute
 Clarify --> Verify
@@ -128,7 +134,7 @@ Verify --> Fail
 ```
 
 補足:
-- Clarify の復帰先は `return_to` で固定（Router が強制）。fileciteturn0file0
+- Clarify の復帰先は `return_to` で固定（Router が強制）。復帰先は原則 `FeasibilityCheck`（Requestの必須スロット充足チェック）を想定する。fileciteturn0file0
 - No Skip は Router と allowed transitions で担保する。fileciteturn0file0
 
 ---

@@ -153,6 +153,84 @@ class LLMClient:
         )
         return payload
 
+    def assess_action_feasibility(
+        self,
+        *,
+        input_text: str,
+        target: str,
+        contract_context: str,
+    ) -> dict[str, Any]:
+        if self.cfg.provider == "stub":
+            return self._stub_assess_action_feasibility(target)
+
+        payload = self._openai_compatible_chat_json(
+            system=(
+                "You are a strict contract feasibility checker. "
+                "Decide whether requested action target is executable under the provided API contract. "
+                "Fail-closed: if uncertain, executable must be false. "
+                "Return JSON only with shape: "
+                "{\"executable\": boolean, \"operation\": string|null, \"reason\": string, "
+                "\"missing_fields\": [{\"path\": string, \"prompt\": string, \"type\": string, \"required\": boolean}]}. "
+                "If executable=false, include at least one missing_fields item."
+            ),
+            user=(
+                f"Input text: {input_text}\n"
+                f"Action target: {target}\n"
+                f"Contract excerpt:\n{contract_context[:3500]}\n"
+                "Return JSON only."
+            ),
+        )
+
+        executable = bool(payload.get("executable", False))
+        operation = payload.get("operation") if isinstance(payload.get("operation"), str) else None
+        reason = str(payload.get("reason", "")).strip() or "contract_check"
+        missing_fields = self._normalize_missing_fields(payload.get("missing_fields"))
+
+        if not executable and not missing_fields:
+            missing_fields = [
+                {
+                    "path": "/operation/name",
+                    "prompt": "Contract Packに定義された操作名を指定してください（例: POST /api/runs）",
+                    "type": "string",
+                    "required": True,
+                }
+            ]
+
+        return {
+            "executable": executable,
+            "operation": operation,
+            "reason": reason,
+            "missing_fields": missing_fields,
+        }
+
+    def infer_operation_candidate(self, *, input_text: str, contract_context: str) -> dict[str, Any]:
+        if self.cfg.provider == "stub":
+            return self._stub_infer_operation_candidate(input_text)
+
+        payload = self._openai_compatible_chat_json(
+            system=(
+                "You infer the most likely contract operation from user action request text. "
+                "Use only operations that exist in provided contract. "
+                "Return JSON only: "
+                "{\"operation\": string|null, \"confidence\": number, \"reason\": string}. "
+                "confidence is 0.0 to 1.0. If uncertain, operation=null and confidence<=0.5."
+            ),
+            user=(
+                f"Input text: {input_text}\n"
+                f"Contract excerpt:\n{contract_context[:3500]}\n"
+                "Return JSON only."
+            ),
+        )
+        op = payload.get("operation")
+        operation = op.strip() if isinstance(op, str) and op.strip() else None
+        try:
+            confidence = float(payload.get("confidence", 0.0))
+        except Exception:
+            confidence = 0.0
+        confidence = max(0.0, min(1.0, confidence))
+        reason = str(payload.get("reason", "")).strip() or "candidate_inference"
+        return {"operation": operation, "confidence": confidence, "reason": reason}
+
     def _openai_compatible_chat_json(self, system: str, user: str) -> dict[str, Any]:
         """OpenAI-compatible JSON helper.
 
@@ -183,6 +261,77 @@ class LLMClient:
 
     def _stub_classify(self, text: str) -> str:
         return str(self._stub_classify_details(text).get("label", "Query"))
+
+    def _normalize_missing_fields(self, value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path", "")).strip()
+            prompt = str(item.get("prompt", "")).strip()
+            ftype = str(item.get("type", "string")).strip() or "string"
+            required = bool(item.get("required", True))
+            if not path or not prompt:
+                continue
+            out.append({"path": path, "prompt": prompt, "type": ftype, "required": required})
+        return out
+
+    def _stub_assess_action_feasibility(self, target: str) -> dict[str, Any]:
+        t = target.lower()
+        allowed = [
+            ("POST /api/runs", ["post /api/runs", "/api/runs", "run 作成", "run作成"]),
+            ("GET /api/runs/:run_id", ["get /api/runs", "run 参照", "run参照", "run id"]),
+            (
+                "GET /api/runs/:run_id/evidence/context",
+                ["evidence/context", "context snapshot", "context 取得"],
+            ),
+            (
+                "GET /api/runs/:run_id/evidence/executions",
+                ["evidence/executions", "execution records", "executions 取得"],
+            ),
+            ("POST /api/runs/:run_id/resume", ["resume", "再開", "/resume"]),
+            ("GET /health", ["health", "/health"]),
+        ]
+        for op, keywords in allowed:
+            if any(k in t for k in keywords):
+                return {"executable": True, "operation": op, "reason": "matched_contract", "missing_fields": []}
+        return {
+            "executable": False,
+            "operation": None,
+            "reason": "operation_not_in_contract",
+            "missing_fields": [
+                {
+                    "path": "/operation/name",
+                    "prompt": "Contract Packにある操作を指定してください（例: POST /api/runs）",
+                    "type": "string",
+                    "required": True,
+                }
+            ],
+        }
+
+    def _stub_infer_operation_candidate(self, input_text: str) -> dict[str, Any]:
+        t = input_text.lower()
+        if "health" in t or "ヘルス" in t or "稼働" in t:
+            return {"operation": "GET /health", "confidence": 0.95, "reason": "health_keyword"}
+        if "resume" in t or "再開" in t:
+            return {"operation": "POST /api/runs/:run_id/resume", "confidence": 0.9, "reason": "resume_keyword"}
+        if "evidence" in t and "context" in t:
+            return {
+                "operation": "GET /api/runs/:run_id/evidence/context",
+                "confidence": 0.9,
+                "reason": "evidence_context_keyword",
+            }
+        if "evidence" in t and ("execution" in t or "records" in t):
+            return {
+                "operation": "GET /api/runs/:run_id/evidence/executions",
+                "confidence": 0.9,
+                "reason": "evidence_execution_keyword",
+            }
+        if "run" in t and ("作成" in t or "実行" in t or "開始" in t):
+            return {"operation": "POST /api/runs", "confidence": 0.8, "reason": "run_create_keyword"}
+        return {"operation": None, "confidence": 0.2, "reason": "no_strong_signal"}
 
     def _openai_compatible_chat_text(self, system: str, user: str) -> str:
         # OpenAI-compatible: POST /chat/completions with messages; return assistant content

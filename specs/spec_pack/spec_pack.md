@@ -78,6 +78,18 @@ LAW の品質基準（2020年代のUI/UX水準。見た目未整備は未完成�
 - Clarify は `missing_fields` があると必ず入る。復帰先は `return_to` で固定。
 - Evidence が書けない場合は **未完了** 扱い（Audit 失敗）。
 
+### 4.0 Request fail-closed（Phase A: MVP）
+
+Request（特に action）は **「実行可能だと Contract で証明できるまで Clarify に留まる」** を不変条件とする（fail-closed）。
+
+- Classify は意図推定のみ（intent_type / request_kind / referenced_packs の確定）。
+- 実行可能性判定（required slots の算出と充足チェック）は **FeasibilityCheck** が担当する。
+- Request(action) で必須スロットが未充足の場合:
+  - `missing_fields` を **Contract 駆動で機械算出**して返す（推測で埋めない）
+  - `status = needs_clarification` で終了し、`return_to = FeasibilityCheck` を返す
+- Clarify 後は必ず `return_to` により FeasibilityCheck に復帰し、充足時のみ PolicyGate → Execute に進む。
+- 「実在しない操作」を断定してはいけない（Contractに該当operationが無い／未確定なら fail-closed で Clarify/Fail）。
+
 ### 4.1 Spec-driven assistant（Phase A）
 
 Single Surface Input を「specs を権威にして答える入口」にするため、Classify 後に **specルーティング** と **内部Spec照会** を行う。
@@ -110,6 +122,7 @@ Single Surface Input を「specs を権威にして答える入口」にする�
   - `/health`
   - `/api/runs` 正常系（Query を想定、PolicyGate 通過、Audit 記録あり）
   - Clarify 分岐（missing_fields を返し、次入力で return_to に戻る）
+  - Request(action) fail-closed（必須未充足なら needs_clarification / return_to=FeasibilityCheck、充足後のみ Execute）
   - Evidence 取得（context_snapshot と execution record が存在）
 
 ---
