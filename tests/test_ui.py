@@ -29,6 +29,8 @@ async def test_ui_result_and_clarify_panel(async_client):
     assert "Clarify" in text
     assert "Resume" in text
     assert "Context Snapshot JSON" in text
+    assert "Grounding" in text
+    assert "fallback_used" in text
 
 
 @pytest.mark.anyio

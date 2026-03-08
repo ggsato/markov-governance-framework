@@ -6,6 +6,7 @@ import re
 from typing import Any, Literal, Optional
 
 from .llm import LLMClient, LLMConfig, LLMRateLimitError, LLMTransientError
+from .contract_catalog import ContractCatalog
 from .evidence_store import EvidenceStore, _now_iso
 from .models import MissingField, NodeState, Violation
 
@@ -36,6 +37,7 @@ FAIL_CODES = {
     "V_EXECUTION_ERROR",
     "V_LLM_RUNTIME_UNAVAILABLE",
     "V_CONTRACT_MISMATCH",
+    "V_CONTRACT_GROUNDING_MISSING",
     "V_USER_EXIT",
 }
 
@@ -150,15 +152,15 @@ def _extract_candidate_operations(text: str) -> tuple[list[str], Optional[str], 
     candidates: list[str] = []
     if any(k in t for k in ["health", "ヘルス", "稼働"]):
         candidates.append("GET /health")
-    if any(k in t for k in ["resume", "再開"]):
+    if any(k in t for k in ["resume", "再開", "続行"]):
         candidates.append("POST /api/runs/:run_id/resume")
-    if any(k in t for k in ["context", "snapshot"]):
+    if any(k in t for k in ["context", "snapshot", "証跡"]):
         candidates.append("GET /api/runs/:run_id/evidence/context")
-    if "execution" in t or "records" in t:
+    if "execution" in t or "records" in t or "履歴" in t:
         candidates.append("GET /api/runs/:run_id/evidence/executions")
     if "run" in t and any(k in t for k in ["作成", "開始", "実行"]):
         candidates.append("POST /api/runs")
-    if not candidates and any(k in t for k in ["実行", "やって", "進めて"]):
+    if not candidates and any(k in t for k in ["実行", "やって", "進めて", "確認"]):
         candidates = ["POST /api/runs", "GET /health"]
     # de-duplicate while keeping order
     uniq: list[str] = []
@@ -271,14 +273,15 @@ class IntakeNode(BaseNode):
 class ClassifyNode(BaseNode):
     node_type = "Classify"
 
-    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path, catalog: ContractCatalog):
         self.llm = llm
         self.store = store
         self.project_root = project_root
+        self.catalog = catalog
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        _drop(state, "V_TASK_UNCLASSIFIED", "V_AMBIGUOUS_OPERATION", "V_CLASSIFICATION_UNCERTAIN")
+        _drop(state, "V_TASK_UNCLASSIFIED", "V_AMBIGUOUS_OPERATION", "V_CLASSIFICATION_UNCERTAIN", "V_CONTRACT_GROUNDING_MISSING")
 
         try:
             details = self.llm.classify_intent_details(state.input_text)
@@ -301,14 +304,64 @@ class ClassifyNode(BaseNode):
 
         referenced_packs = _route_referenced_packs(intent_type, request_kind)
         spec_refs = _build_spec_refs(self.project_root, referenced_packs, state.input_text)
-        candidate_operations, selected, confidence = _extract_candidate_operations(state.input_text)
+        contract_excerpt = str(state.metadata.get("contract_excerpt") or "")
+        has_catalog = self.catalog.has_operations
+        catalog_candidates = self.catalog.search(state.input_text) if has_catalog else []
+        llm_inferred = self.llm.infer_operation_candidate(input_text=state.input_text, contract_context=contract_excerpt)
+        inferred_op = llm_inferred.get("operation") if isinstance(llm_inferred.get("operation"), str) else None
+        inferred_conf = float(llm_inferred.get("confidence", 0.0) or 0.0)
+        fallback_used = False
+        fallback_reason = ""
+        fallback_source = ""
+        fallback_stage = ""
+
+        candidate_operations: list[str] = []
+        for op in catalog_candidates:
+            if op not in candidate_operations:
+                candidate_operations.append(op)
+        if inferred_op and has_catalog and self.catalog.contains(inferred_op) and inferred_op not in candidate_operations:
+            candidate_operations.insert(0, inferred_op)
+        if not candidate_operations:
+            fallback_candidates, _, _ = _extract_candidate_operations(state.input_text)
+            if fallback_candidates:
+                candidate_operations.extend([op for op in fallback_candidates if not has_catalog or self.catalog.contains(op)])
+                fallback_used = bool(candidate_operations)
+                fallback_reason = "catalog_match_weak_or_llm_uncertain"
+                fallback_source = "keyword_hint"
+                fallback_stage = "candidate_extraction"
+
+        selected = inferred_op if inferred_op and inferred_op in candidate_operations else (candidate_operations[0] if candidate_operations else None)
+        confidence = inferred_conf if inferred_op else (0.74 if candidate_operations else 0.0)
         clarified_op = str(state.working_memory.get("operation_name") or "").strip()
+        clarified_unresolved = False
         if clarified_op:
-            if clarified_op not in candidate_operations:
-                candidate_operations.insert(0, clarified_op)
-            selected = clarified_op
-            confidence = 1.0
+            resolved = self.catalog.resolve_operation(clarified_op, preferred=candidate_operations) if has_catalog else None
+            if resolved:
+                if resolved not in candidate_operations:
+                    candidate_operations.insert(0, resolved)
+                selected = resolved
+                confidence = 1.0
+            else:
+                clarified_unresolved = True
+                fallback_used = True
+                fallback_reason = "clarify_answer_unresolved"
+                fallback_source = "heuristic_rule"
+                fallback_stage = "clarify_resume"
         uncertain_fields: list[dict[str, Any]] = []
+        if has_catalog:
+            contract_grounding_status = "catalog_grounded"
+            contract_grounding_source = "contract_catalog"
+        elif contract_excerpt.strip():
+            contract_grounding_status = "excerpt_grounded"
+            contract_grounding_source = "contract_excerpt"
+        else:
+            contract_grounding_status = "grounding_missing"
+            contract_grounding_source = "none"
+        grounding_warnings: list[str] = []
+        if contract_grounding_status != "catalog_grounded":
+            grounding_warnings.append("catalog_unavailable_or_empty")
+        if fallback_used:
+            contract_grounding_status = "fallback_only" if contract_grounding_status != "catalog_grounded" else contract_grounding_status
 
         # Do not overwrite classification by keyword rules.
         # Instead, raise uncertainty and route to Clarify when action-like wording conflicts.
@@ -336,12 +389,25 @@ class ClassifyNode(BaseNode):
             )
 
         if intent_type == "Request" and request_kind == "action":
-            if not selected or confidence < 0.75:
+            contract_grounding_ok = has_catalog
+            if not contract_grounding_ok:
+                uncertain_fields.append({"path": "/contract/grounding", "reason": "contract_grounding_missing"})
+                state.violations.append(Violation(code="V_CONTRACT_GROUNDING_MISSING", severity=3, details={"catalog_size": self.catalog.size}))
+                state.missing_fields = [
+                    MissingField(
+                        path="/contract/grounding",
+                        prompt="ContractCatalog が利用できません。contract_pack から catalog を構築して再実行してください。",
+                        type="string",
+                        required=True,
+                    )
+                ]
+                state.return_to = "Classify"
+            if clarified_unresolved or not selected or confidence < 0.75:
                 uncertain_fields.append({"path": "/operation/name", "reason": "candidate_not_confirmed"})
                 state.missing_fields = [
                     MissingField(
-                        path="/operation/name",
-                        prompt="実行するContract操作名を指定してください（例: POST /api/runs）",
+                        path="/operation/intent",
+                        prompt="どの操作をしたいですか？例: ヘルス確認 / 実行結果参照 / 実行再開",
                         type="string",
                         required=True,
                     )
@@ -356,10 +422,28 @@ class ClassifyNode(BaseNode):
             "candidate_confidence": confidence,
         }
         state.working_memory["uncertain_fields"] = uncertain_fields
+        state.working_memory["contract_catalog_version"] = "contract_pack.v1"
+        state.working_memory["contract_grounding_status"] = contract_grounding_status
+        state.working_memory["contract_grounding_source"] = contract_grounding_source
+        state.working_memory["grounding_warnings"] = grounding_warnings
+        state.working_memory["fallback_used"] = fallback_used
+        state.working_memory["fallback_reason"] = fallback_reason
+        state.working_memory["fallback_stage"] = fallback_stage
+        state.working_memory["fallback_source"] = fallback_source
         state.working_memory["referenced_packs"] = referenced_packs
         state.metadata["request_kind"] = request_kind
         state.metadata["spec_refs"] = spec_refs
         state.metadata["referenced_packs"] = referenced_packs
+        state.metadata["contract_grounding"] = {
+            "catalog_size": self.catalog.size,
+            "contract_excerpt_loaded": bool(contract_excerpt.strip()),
+            "status": contract_grounding_status,
+            "source": contract_grounding_source,
+            "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
+            "fallback_stage": fallback_stage,
+            "fallback_source": fallback_source,
+        }
 
         _append_execution_record(
             state=state,
@@ -379,6 +463,11 @@ class ClassifyNode(BaseNode):
                 "candidate_operations": candidate_operations,
                 "selected_operation_candidate": selected,
                 "candidate_confidence": confidence,
+                "fallback_used": fallback_used,
+                "fallback_reason": fallback_reason,
+                "fallback_stage": fallback_stage,
+                "fallback_source": fallback_source,
+                "contract_grounding": state.metadata.get("contract_grounding", {}),
             },
         )
         return state
@@ -387,14 +476,15 @@ class ClassifyNode(BaseNode):
 class FeasibilityCheckNode(BaseNode):
     node_type = "FeasibilityCheck"
 
-    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path, catalog: ContractCatalog):
         self.llm = llm
         self.store = store
         self.project_root = project_root
+        self.catalog = catalog
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        _drop(state, "V_MISSING_FIELDS")
+        _drop(state, "V_MISSING_FIELDS", "V_CONTRACT_GROUNDING_MISSING")
         state.missing_fields = []
         state.return_to = None
 
@@ -402,104 +492,179 @@ class FeasibilityCheckNode(BaseNode):
         request_kind = details.get("request_kind")
 
         if state.task_type == "Request" and request_kind == "action":
+            contract_context = str(state.metadata.get("contract_excerpt") or "")
+            contract_grounding_ok = self.catalog.has_operations
+            if not contract_grounding_ok:
+                state.return_to = "FeasibilityCheck"
+                state.missing_fields = [
+                    MissingField(
+                        path="/contract/grounding",
+                        prompt="ContractCatalog が利用できません。contract_pack から catalog を構築して再実行してください。",
+                        type="string",
+                        required=True,
+                    )
+                ]
+                state.violations.append(
+                    Violation(
+                        code="V_CONTRACT_GROUNDING_MISSING",
+                        severity=3,
+                        details={"catalog_size": self.catalog.size, "has_contract_excerpt": bool(contract_context.strip())},
+                    )
+                )
+                _append_execution_record(
+                    state=state,
+                    store=self.store,
+                    project_root=self.project_root,
+                    node="FeasibilityCheck",
+                    plan=["Validate contract grounding availability", "Fail-closed to clarify"],
+                    refs={
+                        "spec_refs": state.metadata.get("spec_refs", []),
+                        "referenced_packs": state.metadata.get("referenced_packs", []),
+                        "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
+                    },
+                    result={"status": "needs_clarification", "reason": "contract_grounding_missing"},
+                )
+                return state
+
             selected = details.get("selected_operation_candidate")
             confidence = float(details.get("candidate_confidence", 0.0) or 0.0)
-            chosen_name = str(state.working_memory.get("operation_name") or "").strip()
+            chosen_name = str(
+                state.working_memory.get("operation_name")
+                or state.working_memory.get("operation_intent")
+                or state.working_memory.get("intent")
+                or ""
+            ).strip()
             target = str(state.working_memory.get("target") or "").strip()
-            confirm = _parse_confirm(state.working_memory.get("operation_confirm") or state.working_memory.get("confirm"))
-            contract_context = str(state.metadata.get("contract_excerpt") or "")
+            candidate_ops = details.get("candidate_operations", [])
+            if not isinstance(candidate_ops, list):
+                candidate_ops = []
+            resolved_from_input = self.catalog.resolve_operation(state.input_text, preferred=candidate_ops) if self.catalog.has_operations else None
+            if not selected and resolved_from_input:
+                selected = resolved_from_input
+                details["selected_operation_candidate"] = resolved_from_input
+                details["candidate_confidence"] = max(confidence, 0.78)
+                details["candidate_operations"] = list(dict.fromkeys([resolved_from_input, *candidate_ops]))
+                confidence = float(details["candidate_confidence"])
 
-            if chosen_name:
-                assessed = self.llm.assess_action_feasibility(
-                    input_text=state.input_text,
-                    target=chosen_name,
-                    contract_context=contract_context,
-                )
-                if assessed.get("executable"):
-                    op = str(assessed.get("operation") or chosen_name).strip()
-                    selected = op
-                    details["selected_operation_candidate"] = op
+            if chosen_name and self.catalog.has_operations:
+                resolved = self.catalog.resolve_operation(chosen_name, preferred=details.get("candidate_operations", []))
+                if resolved:
+                    selected = resolved
+                    details["selected_operation_candidate"] = resolved
                     details["candidate_confidence"] = 1.0
-                    details["candidate_operations"] = list(dict.fromkeys([*details.get("candidate_operations", []), op]))
+                    details["candidate_operations"] = list(dict.fromkeys([resolved, *details.get("candidate_operations", [])]))
                     confidence = 1.0
                 else:
-                    mfs = assessed.get("missing_fields")
-                    if not isinstance(mfs, list):
-                        mfs = []
                     state.missing_fields = [
                         MissingField(
-                            path=str(mf.get("path", "/operation/name")),
-                            prompt=str(mf.get("prompt", "実行したい内容をもう少し具体的に教えてください（対象/操作）")),
-                            type=str(mf.get("type", "string")),
-                            required=bool(mf.get("required", True)),
+                            path="/operation/intent",
+                            prompt="操作内容を別の言い方で教えてください（例: ヘルス確認、実行履歴を表示）",
+                            type="string",
+                            required=True,
                         )
-                        for mf in mfs
-                        if isinstance(mf, dict)
                     ]
-                    if not state.missing_fields:
-                        state.missing_fields = [
-                            MissingField(
-                                path="/operation/name",
-                                prompt="実行したい内容をもう少し具体的に教えてください（対象/操作）",
-                                type="string",
-                                required=True,
-                            )
-                        ]
                     state.return_to = "FeasibilityCheck"
                     state.violations.append(
-                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": len(state.missing_fields), "reason": "operation_not_confirmed"})
+                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "operation_not_grounded"})
                     )
                     _append_execution_record(
                         state=state,
                         store=self.store,
                         project_root=self.project_root,
                         node="FeasibilityCheck",
-                        plan=["Validate provided operation against contract", "Request clarification"],
+                        plan=["Resolve operation from contract catalog", "Request re-clarification"],
                         refs={
                             "spec_refs": state.metadata.get("spec_refs", []),
                             "referenced_packs": state.metadata.get("referenced_packs", []),
                             "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
                         },
-                        result={"status": "needs_clarification", "reason": "operation_not_confirmed"},
+                        result={"status": "needs_clarification", "reason": "operation_not_grounded"},
                     )
                     return state
 
-            if not selected or confidence < 0.75:
+            if not selected or not self.catalog.contains(str(selected)) or confidence < 0.75:
                 state.missing_fields = [
                     MissingField(
-                        path="/operation/name",
-                        prompt="実行するContract操作名を指定してください（例: POST /api/runs）",
-                        type="string",
-                        required=True,
-                    )
-                ]
-            elif confirm is not True:
-                state.missing_fields = [
-                    MissingField(
-                        path="/operation/confirm",
-                        prompt=f"推定操作は「{selected}」です。この操作で実行しますか？ (yes/no)",
-                        type="string",
-                        required=True,
-                    )
-                ]
-            elif not target:
-                state.missing_fields = [
-                    MissingField(
-                        path="/operation/target",
-                        prompt="対象は何ですか",
+                        path="/operation/intent",
+                        prompt="実行したい操作を自然文で教えてください（例: ヘルス確認、実行履歴の確認）",
                         type="string",
                         required=True,
                     )
                 ]
             else:
-                state.metadata["validated_operation"] = selected
-                state.working_memory["operation"] = {
-                    "name": selected,
-                    "target": target,
-                    "type": "contract_validated_action",
-                }
-                state.working_memory["uncertain_fields"] = []
-                _drop(state, "V_AMBIGUOUS_OPERATION")
+                op = self.catalog.get(str(selected))
+                required_slots = op.required_slots if op else []
+                # For action requests, do not auto-execute from opaque inference only.
+                # If the user did not provide operation intent and input does not explicitly
+                # mention a grounded operation alias, require clarification.
+                if op and not chosen_name:
+                    lowered = state.input_text.lower()
+                    explicit_grounding = op.operation_id.lower() in lowered or any(
+                        len(alias) >= 4 and alias in lowered for alias in op.aliases
+                    )
+                    if not explicit_grounding:
+                        state.missing_fields = [
+                            MissingField(
+                                path="/operation/intent",
+                                prompt="どの操作を実行したいかを具体的に教えてください（例: ヘルス確認、実行履歴の確認）",
+                                type="string",
+                                required=True,
+                            )
+                        ]
+                        state.return_to = "FeasibilityCheck"
+                        state.violations.append(
+                            Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "operation_intent_required"})
+                        )
+                        _append_execution_record(
+                            state=state,
+                            store=self.store,
+                            project_root=self.project_root,
+                            node="FeasibilityCheck",
+                            plan=["Check explicit operation intent", "Fail-closed to clarify"],
+                            refs={
+                                "spec_refs": state.metadata.get("spec_refs", []),
+                                "referenced_packs": state.metadata.get("referenced_packs", []),
+                                "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
+                            },
+                            result={"status": "needs_clarification", "reason": "operation_intent_required"},
+                        )
+                        return state
+                if "policy_block" in (op.blocked_conditions if op else []):
+                    state.metadata["policy_sensitive_operation"] = True
+                slot_missing: list[MissingField] = []
+                for slot in required_slots:
+                    if slot == "/operation/run_id":
+                        run_id = str(state.working_memory.get("run_id") or target or "").strip()
+                        if not run_id:
+                            slot_missing.append(
+                                MissingField(
+                                    path="/operation/run_id",
+                                    prompt="対象の run_id を教えてください",
+                                    type="string",
+                                    required=True,
+                                )
+                            )
+                    elif slot == "/operation/clarify_answers":
+                        clarify_answers = state.working_memory.get("clarify_answers")
+                        if not isinstance(clarify_answers, dict) or not clarify_answers:
+                            slot_missing.append(
+                                MissingField(
+                                    path="/operation/clarify_answers",
+                                    prompt="再開時に反映する回答を1つ以上教えてください",
+                                    type="object",
+                                    required=True,
+                                )
+                            )
+                state.missing_fields = slot_missing
+                if not state.missing_fields:
+                    state.metadata["validated_operation"] = selected
+                    state.working_memory["operation"] = {
+                        "name": selected,
+                        "target": target,
+                        "type": "contract_validated_action",
+                    }
+                    state.working_memory["uncertain_fields"] = []
+                    _drop(state, "V_AMBIGUOUS_OPERATION")
 
             if state.missing_fields:
                 state.return_to = "FeasibilityCheck"
@@ -580,12 +745,15 @@ class ClarifyNode(BaseNode):
                 return state
 
             metadata: dict[str, Any] = {}
-            op_name = str(provided.get("operation_name") or provided.get("name") or "").strip()
+            op_name = str(provided.get("operation_name") or provided.get("operation_intent") or provided.get("name") or "").strip()
             target = str(provided.get("target") or "").strip()
+            run_id = str(provided.get("run_id") or "").strip()
             confirm = _parse_confirm(provided.get("operation_confirm") or provided.get("confirm"))
             if op_name:
+                metadata["operation_intent"] = op_name
                 metadata["operation_name"] = op_name
                 state.working_memory["operation_name"] = op_name
+                state.working_memory["operation_intent"] = op_name
                 metadata["request_kind"] = "action"
                 state.metadata["request_kind"] = "action"
                 details = state.working_memory.get("intent_details")
@@ -605,6 +773,9 @@ class ClarifyNode(BaseNode):
             if target:
                 metadata["target"] = target
                 state.working_memory["target"] = target
+            if run_id:
+                metadata["run_id"] = run_id
+                state.working_memory["run_id"] = run_id
             if confirm is not None:
                 metadata["operation_confirm"] = "yes" if confirm else "no"
                 state.working_memory["operation_confirm"] = "yes" if confirm else "no"
@@ -843,7 +1014,12 @@ class Router:
                 return "Classify"
             return state.return_to or "FeasibilityCheck"
 
-        if _has(state, "V_MISSING_FIELDS") or _has(state, "V_AMBIGUOUS_OPERATION") or _has(state, "V_CLASSIFICATION_UNCERTAIN"):
+        if (
+            _has(state, "V_MISSING_FIELDS")
+            or _has(state, "V_AMBIGUOUS_OPERATION")
+            or _has(state, "V_CLASSIFICATION_UNCERTAIN")
+            or _has(state, "V_CONTRACT_GROUNDING_MISSING")
+        ):
             return "Clarify"
 
         if current == "Intake":
@@ -875,10 +1051,12 @@ class GovernanceRuntime:
         self.router = Router()
         cfg = llm_cfg or LLMConfig()
         self.llm = LLMClient(cfg)
+        contract_path = self.project_root / "specs" / "contract_pack" / "contract_pack.md"
+        self.contract_catalog = ContractCatalog.from_markdown(contract_path)
         self.nodes: dict[NodeType, BaseNode] = {
             "Intake": IntakeNode(),
-            "Classify": ClassifyNode(self.llm, store, project_root),
-            "FeasibilityCheck": FeasibilityCheckNode(self.llm, store, project_root),
+            "Classify": ClassifyNode(self.llm, store, project_root, self.contract_catalog),
+            "FeasibilityCheck": FeasibilityCheckNode(self.llm, store, project_root, self.contract_catalog),
             "Clarify": ClarifyNode(self.llm, store, project_root),
             "PolicyGate": PolicyGateNode(self.llm, store, project_root),
             "Execute": ExecuteNode(self.llm, store, project_root),
@@ -907,6 +1085,13 @@ class GovernanceRuntime:
             except Exception:
                 state.metadata["spec_excerpt"] = ""
                 state.metadata["specs_used"] = False
+        if "contract_excerpt" not in state.metadata:
+            try:
+                p = self.project_root / "specs" / "contract_pack" / "contract_pack.md"
+                state.metadata["contract_excerpt"] = p.read_text(encoding="utf-8")[:3500]
+            except Exception:
+                state.metadata["contract_excerpt"] = ""
+        state.metadata["contract_catalog_size"] = self.contract_catalog.size
         if "policy_excerpt" not in state.metadata:
             try:
                 p1 = self.project_root / "specs" / "ops_pack" / "policy.md"

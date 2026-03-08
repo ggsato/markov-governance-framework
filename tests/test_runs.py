@@ -1,6 +1,8 @@
 import pytest
 
 from apps.api.markov_runtime.llm import LLMClient
+from apps.api.markov_runtime.contract_catalog import ContractCatalog
+from pathlib import Path
 
 
 STUB_OPTIONS = {
@@ -163,14 +165,61 @@ async def test_candidate_operations_present_for_ambiguous_request(async_client):
 
 
 @pytest.mark.anyio
+async def test_contract_grounding_metadata_recorded(async_client):
+    create = await _create_stub_run(async_client, "この仕組みは何?")
+    body = create.json()
+    md = body["final_state"]["metadata"]
+    assert md.get("contract_catalog_size", 0) >= 1
+    assert "contract_excerpt" in md
+
+
+@pytest.mark.anyio
+async def test_contract_grounding_missing_fails_closed(async_client, monkeypatch):
+    monkeypatch.setattr(
+        "apps.api.markov_runtime.runtime.ContractCatalog.from_markdown",
+        lambda _path: ContractCatalog([]),
+    )
+    create = await _create_stub_run(async_client, "実行して")
+    body = create.json()
+    assert body["status"] in {"needs_clarification", "failed"}
+    assert any(v["code"] == "V_CONTRACT_GROUNDING_MISSING" for v in body["final_state"]["violations"])
+
+
+def test_contract_catalog_has_grounding_fields():
+    path = Path(__file__).resolve().parents[1] / "specs" / "contract_pack" / "contract_pack.md"
+    catalog = ContractCatalog.from_markdown(path)
+    assert catalog.size >= 1
+    op = catalog.get("POST /api/runs/:run_id/resume") or catalog.get("POST /api/runs/{run_id}/resume")
+    assert op is not None
+    assert isinstance(op.required_slots, list)
+    assert "/operation/run_id" in op.required_slots
+    assert isinstance(op.blocked_conditions, list)
+    assert isinstance(op.contract_constraints, list)
+
+
+@pytest.mark.anyio
+async def test_fallback_usage_recorded_in_evidence(async_client):
+    create = await _create_stub_run(async_client, "候補を確認して進めて")
+    run_id = create.json()["run_id"]
+    ex = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
+    records = ex.json()["records"]
+    classify = next((r for r in records if r.get("node") == "Classify"), None)
+    assert classify is not None
+    result = classify.get("result", {})
+    assert "fallback_used" in result
+    if result.get("fallback_used"):
+        assert result.get("fallback_reason")
+
+
+@pytest.mark.anyio
 async def test_uncertain_operation_name_is_not_accepted(async_client):
     create = await _create_stub_run(async_client, "実行して。まだ対象は決まってない")
     run_id = create.json()["run_id"]
     resume = await _resume_stub_run(async_client, run_id, {"operation_name": "わからない"})
     body = resume.json()
     assert body["status"] == "needs_clarification"
-    assert any(mf["path"] == "/operation/name" for mf in body["final_state"]["missing_fields"])
-    assert "推定操作は「わかりません」" not in str(body["final_state"]["missing_fields"])
+    assert any(mf["path"] == "/operation/intent" for mf in body["final_state"]["missing_fields"])
+    assert "Contract操作名" not in str(body["final_state"]["missing_fields"])
 
 
 @pytest.mark.anyio

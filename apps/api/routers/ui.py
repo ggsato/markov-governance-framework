@@ -218,9 +218,14 @@ def _render_result(res: dict, request: Request):
     llm_provider = llm_meta.get("provider") or md.get("llm_provider") or "stub"
     llm_model = llm_meta.get("model") or md.get("llm_model") or ""
     llm_external = bool(llm_meta.get("external")) or (llm_provider != "stub")
-    llm_used = bool(md.get("llm_used"))  # set by ExecuteNode when answer is produced
     llm_calls = md.get("llm_calls", 0)
     llm_ext_calls = md.get("llm_external_calls", 0)
+    contract_grounding = md.get("contract_grounding") if isinstance(md.get("contract_grounding"), dict) else {}
+    grounding_status = wm.get("contract_grounding_status") or contract_grounding.get("status") or "unknown"
+    grounding_source = wm.get("contract_grounding_source") or contract_grounding.get("source") or "unknown"
+    catalog_size = md.get("contract_catalog_size", contract_grounding.get("catalog_size", 0))
+    fallback_used = bool(wm.get("fallback_used") or contract_grounding.get("fallback_used"))
+    fallback_reason = wm.get("fallback_reason") or contract_grounding.get("fallback_reason") or "-"
 
     # Render trace rows
     trace_rows = "".join(
@@ -400,6 +405,17 @@ def _render_result(res: dict, request: Request):
       <h3 class='text-sm font-medium'>LLM</h3>
       <div class='mt-2 flex flex-wrap gap-2'>{llm_badge}{llm_badge2}{llm_badge3}</div>
       <div class='mt-3 text-xs text-slate-500'>External LLM = OpenAI互換APIを実呼び出し。Stub LLM = 外部呼び出しなし（デモ/テスト用）。</div>
+    </div>
+
+    <div class='bg-white rounded-2xl shadow-sm p-5 border border-slate-200'>
+      <h3 class='text-sm font-medium'>Grounding</h3>
+      <ul class='mt-2 text-sm space-y-1'>
+        <li><span class='font-mono'>status</span>: {grounding_status}</li>
+        <li><span class='font-mono'>source</span>: {grounding_source}</li>
+        <li><span class='font-mono'>catalog_size</span>: {catalog_size}</li>
+        <li><span class='font-mono'>fallback_used</span>: {str(fallback_used).lower()}</li>
+        <li><span class='font-mono'>fallback_reason</span>: {fallback_reason}</li>
+      </ul>
     </div>
   </div>
 </div>

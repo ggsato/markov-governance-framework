@@ -186,5 +186,6 @@ async def get_executions(run_id: str):
             "created_at": rec.get("created_at"),
             "node": rec.get("node"),
             "refs": rec.get("refs", {}),
+            "result": rec.get("result", {}),
         })
     return {"run_id": run_id, "records": records}

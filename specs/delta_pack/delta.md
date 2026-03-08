@@ -1,154 +1,73 @@
-# Delta Pack（今回の変更点のみ）
+# delta.md
 
-対象: Classify-Clarify ループ強化 / 継続開発 delta
+## Title
+ContractCatalog Grounding for Classify and Feasibility
 
----
+## Why
 
-## ■ なぜ変更するのか（Background）
+現行の Classify-Clarify ループは、LLM-backed・fail-closed・violation-based uncertainty という中核は満たしているが、次の弱点が残っている。
 
-既存の Markov Governance Demo は、Single Surface Input からの統治デモとしては成立しているが、
-曖昧入力に対する **Classify-Clarify ループ** が弱い。
+1. `candidate_operations` 抽出に暫定的なヒント層が残っており、runtime 側の語句ヒントに依存する比率が高い
+2. FeasibilityCheck の contract grounding が弱く、`contract_excerpt` または等価な contract/catalog context が不足しても動作しうる経路がある
+3. その結果、自然文 → candidate operation → feasibility → clarify / proceed の連鎖が、Contract Pack に十分 grounded されない場合がある
 
-このままだと、接続先アプリ側で
-- 細かすぎる required fields の定義
-- 固定辞書的な操作判定
-- 90年代AI的な細分化ロジック
+本deltaの目的は、Classify と Feasibility を **ContractCatalog / contract grounding 主体**に強化し、暫定ヒント層を補助へ後退させることである。
 
-を持たないと安全に処理できず、統治フレームワークの汎用性が下がる。
+## What will change
 
-したがって今回の delta では、
-**曖昧さの吸収責務をフレームワーク側へ寄せる**。
+今回の変更では、以下を導入または明示する。
 
-重要:
-- 本フレームワークは **LLM を前提**とする
-- ただし **特定LLMに依存しない**
-- 既定実装は **OpenAI 互換API** とする
-- LLM 不在ではこのフレームワークの意味は成立しないため、この前提を仕様・契約・UI・evidence に明記する
+1. runtime 起動時または初回参照時に `ContractCatalog` を構築する
+2. `candidate_operations` は ContractCatalog 検索を主根拠として抽出する
+3. LLM は candidate generation の補助または rerank に利用してよいが、catalog に存在しない操作を既知操作として確定してはならない
+4. FeasibilityCheck は ContractCatalog の
+   - operation id
+   - aliases
+   - required slots
+   - blocked conditions
+   - contract constraints
+   を主根拠として判定する
+5. contract grounding が不足する場合は `V_CONTRACT_GROUNDING_MISSING` を violation として記録し、Request(action) は fail-closed で停止する
+6. 暫定ヒント層が使用された場合、その事実を evidence に記録する
 
----
+## What must remain stable
 
-## ■ 何を変更するか（Delta）
+以下は変更してはならない。
 
-### 1) Classify を単純な intent 判定から複合出力へ拡張
+- Single Surface Input
+- no-skip
+- Policy Gate
+- Evidence-first
+- fail-closed
+- Classify-Clarify is LLM-backed
+- 特定ベンダ非依存の Contract / Spec
+- デフォルト実装は OpenAI 互換
+- `return_to` による resume semantics
+- governed state / allowed transitions / gates / evidence を検証対象とする方針
 
-Classify は以下を返す。
-- `intent_type`
-- `request_kind`
-- `referenced_packs`
-- `spec_refs`
-- `candidate_operations`
-- `selected_operation_candidate`
-- `candidate_confidence`
-- `uncertain_fields`
+## Non-targets
 
-意図:
-- intent と operation candidate を分離する
-- 曖昧入力でも候補操作集合を state に保持する
-- Contract Pack を根拠にした候補抽出を行う
+今回のdeltaでは、以下は対象外とする。
 
-### 2) Clarify を不足情報収集専用にしない
+- 実アプリ固有の operation catalog 詳細設計
+- ai-expense など外部アプリとの統合
+- Policy Gate の本質変更
+- Evidence schema の全面再設計
+- 特定 LLM ベンダ固有機能への依存
+- product-specific UI/UX の拡張
 
-Clarify は以下の3モードを持つ。
-- `disambiguation`
-- `slot_filling`
-- `policy`
+## Acceptance Criteria
 
-意図:
-- 操作未確定と必須スロット不足を分離する
-- policy 上の不足を field 不足に混ぜない
-- failure を triageable にする
+- AC-CG-01 ContractCatalog が利用可能な場合、`candidate_operations` は catalog grounding を根拠に生成される
+- AC-CG-02 `contract_excerpt` または等価な contract/catalog grounding が不足する場合、`V_CONTRACT_GROUNDING_MISSING` が記録され、Request(action) は fail-closed で停止する
+- AC-CG-03 FeasibilityCheck は required slots / blocked conditions / contract constraints を catalog から参照して `missing_fields` を算出する
+- AC-CG-04 Clarify 後の `missing_fields` 再計算は catalog / contract grounding に基づく
+- AC-CG-05 暫定ヒント層が使われた場合、その事実が evidence に記録される
+- AC-CG-06 live / stub / UI テストで、grounding 不足時に proceed しないことが確認できる
 
-### 3) Clarify に最小質問戦略を持たせる
+## Migration / rollout notes
 
-Clarify は violation の影響度を見て、最重要論点から処理する。
-
-- 高影響 violation を残したまま低影響項目の回収を優先しない
-- 同レベルの violation はまとめて質問してよい
-- `clarify_goal`
-- `clarify_priority_queue`
-- `clarify_attempt_count`
-を state に持つ
-
-### 4) Clarify 回答を raw text のまま戻さない
-
-- Clarify 回答は LLM-backed に metadata 化する
-- `missing_fields`
-- `uncertain_fields`
-- `selected_operation_candidate`
-- `candidate_confidence`
-- `exit_reason`
-を更新する
-- Router は `return_to` に従って復帰させる
-
-### 5) Clarify の終了条件を明文化する
-
-以下の exit conditions を導入する。
-- `processable`
-- `reclassify_needed`
-- `blocked`
-- `unresolved`
-- `user_exit`
-
-### 6) Clarify を Gate 前専用にしない
-
-Clarify は state repair operator として扱い、
-- Classify
-- FeasibilityCheck
-- PolicyGate
-- Execute
-- Verify
-から入れる構造を維持・明文化する。
-
-### 7) NodeState をグループ化して定義する
-
-NodeState を以下に分けて扱う。
-- Core governed state
-- Derived operational state
-- Clarify working state
-
-意図:
-- 何が Markov 的遷移判断の核かを明確にする
-- utility 的な作業状態を混同しない
-
-### 8) LLM-backed を仕様と契約に明記する
-
-- Classify / Clarify は LLM 呼び出し前提であること
-- 特定ベンダ依存ではないこと
-- 既定実装は OpenAI 互換APIであること
-- LLM設定が context snapshot / execution record に残ること
-
----
-
-## ■ 触ってはいけない領域（Non-target）
-
-- Evidence schema の既存互換性は壊さない
-- Router の必須ゲート原則は維持する
-- PolicyGate / Audit の必須性は変えない
-- 既存の Query / Policy block / Evidence デモを壊さない
-- UI の全面刷新は行わない。今回必要なのは Clarify panel と state summary の拡張まで
-- step4_codex_prompt.md は変更しない
-
----
-
-## ■ 受け入れ基準（Acceptance Criteria）
-
-1. Query 入力で既存の正常系 trace と evidence 取得が維持される
-2. Classify の execution record に `spec_refs` と `referenced_packs` が残る
-3. 曖昧な Request(action) で `candidate_operations` と `selected_operation_candidate` が state に現れる
-4. 候補操作が未確定または信頼不足のまま Execute に進まない
-5. Clarify が `disambiguation | slot_filling | policy` のいずれかを state に残す
-6. Clarify が `clarify_goal` と `clarify_priority_queue` を扱える
-7. Clarify 回答後、raw text ではなく metadata 更新を経て `return_to` に復帰する
-8. `user_exit` による bounded 停止ができる
-9. context snapshot に LLM 設定が残る
-10. 既定実装が OpenAI 互換であることが spec / contract / UI / evidence のいずれかで確認できる
-11. 特定LLM前提の仕様になっていない
-12. 既存の未変更仕様が失われていない
-
----
-
-## ■ 実装メモ（Codex向け意図の補足）
-
-- 既存 pack の未変更部分を削らず、差分適用で更新すること
-- Query / Request / Policy block の既存デモとテストは維持すること
-- ai-expense のような接続先アプリで細かい field 定義に頼りすぎなくて済むよう、候補操作・不確実性・Clarify mode を framework core に寄せること
+- 既存のヒント層は即時削除ではなく、暫定 fallback として残してよい
+- ただし fallback は ContractCatalog より優先してはならない
+- fallback 使用時は evidence に `fallback_hint_used=true` または等価な記録を残すこと
+- 実アプリ接続時は、app-specific catalog を ContractCatalog に接続して拡張する
