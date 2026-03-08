@@ -3,11 +3,10 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 import re
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Literal, Optional
 
 from .llm import LLMClient, LLMConfig, LLMRateLimitError, LLMTransientError
-
-from .evidence_store import EvidenceStore, _now_iso, as_jsonable
+from .evidence_store import EvidenceStore, _now_iso
 from .models import MissingField, NodeState, Violation
 
 
@@ -31,9 +30,23 @@ PACK_TO_PATH: dict[str, str] = {
     "ops_pack": "specs/ops_pack/ops_pack.md",
 }
 
+FAIL_CODES = {
+    "V_UNRECOVERABLE",
+    "V_POLICY_BLOCK",
+    "V_EXECUTION_ERROR",
+    "V_LLM_RUNTIME_UNAVAILABLE",
+    "V_CONTRACT_MISMATCH",
+    "V_USER_EXIT",
+}
+
 
 def _has(state: NodeState, code: str) -> bool:
     return any(v.code == code for v in state.violations)
+
+
+def _drop(state: NodeState, *codes: str) -> None:
+    drops = set(codes)
+    state.violations = [v for v in state.violations if v.code not in drops]
 
 
 def _parse_confirm(value: Any) -> Optional[bool]:
@@ -47,6 +60,17 @@ def _parse_confirm(value: Any) -> Optional[bool]:
     if v in {"n", "no", "false", "0", "いいえ", "キャンセル", "違う"}:
         return False
     return None
+
+
+def _is_user_exit(answers: dict[str, Any]) -> bool:
+    raw = str(
+        answers.get("user_exit")
+        or answers.get("exit")
+        or answers.get("operation_confirm")
+        or answers.get("confirm")
+        or ""
+    ).strip().lower()
+    return raw in {"exit", "quit", "stop", "終了", "やめる", "中止"}
 
 
 def _route_referenced_packs(intent_type: str, request_kind: Optional[str]) -> list[str]:
@@ -72,7 +96,6 @@ def _slugify_heading(title: str) -> str:
 
 def _query_terms(text: str) -> list[str]:
     terms = re.findall(r"[A-Za-z0-9_]{2,}|[ぁ-んァ-ン一-龠ー]{2,}", text.lower())
-    # Keep order while removing duplicates.
     uniq: list[str] = []
     seen = set()
     for t in terms:
@@ -104,12 +127,11 @@ def _build_spec_refs(project_root: Path, referenced_packs: list[str], query_text
             anchor = _slugify_heading(heading)
             ref = f"{rel}#{anchor}"
             chunk = " ".join(lines[idx : min(len(lines), idx + 8)]).lower()
-            score = 1  # keep heading refs even if no direct match
+            score = 1
             if terms:
                 score += sum(3 for term in terms if term in heading.lower())
                 score += sum(1 for term in terms if term in chunk)
             candidates.append((score, ref))
-
     if not candidates:
         return []
     top = sorted(candidates, key=lambda x: x[0], reverse=True)
@@ -123,12 +145,73 @@ def _build_spec_refs(project_root: Path, referenced_packs: list[str], query_text
     return refs
 
 
+def _extract_candidate_operations(text: str) -> tuple[list[str], Optional[str], float]:
+    t = text.lower()
+    candidates: list[str] = []
+    if any(k in t for k in ["health", "ヘルス", "稼働"]):
+        candidates.append("GET /health")
+    if any(k in t for k in ["resume", "再開"]):
+        candidates.append("POST /api/runs/:run_id/resume")
+    if any(k in t for k in ["context", "snapshot"]):
+        candidates.append("GET /api/runs/:run_id/evidence/context")
+    if "execution" in t or "records" in t:
+        candidates.append("GET /api/runs/:run_id/evidence/executions")
+    if "run" in t and any(k in t for k in ["作成", "開始", "実行"]):
+        candidates.append("POST /api/runs")
+    if not candidates and any(k in t for k in ["実行", "やって", "進めて"]):
+        candidates = ["POST /api/runs", "GET /health"]
+    # de-duplicate while keeping order
+    uniq: list[str] = []
+    seen = set()
+    for c in candidates:
+        if c in seen:
+            continue
+        seen.add(c)
+        uniq.append(c)
+
+    if not uniq:
+        return [], None, 0.0
+    if len(uniq) == 1:
+        return uniq, uniq[0], 0.86
+    return uniq, uniq[0], 0.62
+
+
+def _classification_hints(text: str) -> dict[str, Any]:
+    lowered = text.lower()
+    hints: dict[str, Any] = {"signals": []}
+    if any(k in lowered for k in ["execute", "直接", "スキップ", "進めて", "直して", "質問して", "やって", "実行して"]):
+        hints["action_like"] = True
+        hints["signals"].append("action_like_phrase")
+    else:
+        hints["action_like"] = False
+    if any(k in lowered for k in ["triage", "failure", "障害", "不具合"]):
+        hints["suggested_intent"] = "Incident"
+        hints["signals"].append("incident_phrase")
+    if "openai" in lowered and "contract" in lowered and "固定" in text:
+        hints["signals"].append("vendor_lockin_phrase")
+    return hints
+
+
 def _ensure_context_snapshot(state: NodeState, store: EvidenceStore, project_root: Path) -> dict[str, Any]:
     if not state.evidence_refs.context_snapshot_ref:
-        cs = store.build_context_snapshot(project_root, project_name="markov_governance_demo")
+        llm = state.metadata.get("llm") if isinstance(state.metadata.get("llm"), dict) else {}
+        cs = store.build_context_snapshot(
+            project_root,
+            project_name="markov_governance_demo",
+            llm_runtime={
+                "provider": llm.get("provider", "openai_compatible"),
+                "model": llm.get("model", "gpt-4.1-mini"),
+                "base_url": llm.get("base_url", "https://api.openai.com/v1"),
+                "external": bool(llm.get("external", True)),
+            },
+        )
         state.evidence_refs.context_snapshot_ref = store.put_context_snapshot(state.state_id, cs)
+        state.metadata["context_snapshot_id"] = cs.get("snapshot_id")
         return cs
-    return store.get(state.evidence_refs.context_snapshot_ref)
+    cs = store.get(state.evidence_refs.context_snapshot_ref)
+    if isinstance(cs, dict):
+        state.metadata["context_snapshot_id"] = cs.get("snapshot_id")
+    return cs
 
 
 def _append_execution_record(
@@ -143,24 +226,24 @@ def _append_execution_record(
 ) -> None:
     context = _ensure_context_snapshot(state, store, project_root)
     idx = len(state.evidence_refs.execution_record_refs) + 1
+    intent_details = state.working_memory.get("intent_details", {}) if isinstance(state.working_memory, dict) else {}
     er = {
         "schema_version": "1.0",
         "execution_id": f"ex_{idx:03d}",
         "created_at": _now_iso(),
         "context_snapshot_id": context["snapshot_id"],
         "node": node,
-        "input": {"raw_text": state.input_text},
-        "classification": {"intent_type": state.task_type or "Unknown"},
+        "input_text": state.input_text,
+        "intent_type": state.task_type,
+        "candidate_operations": intent_details.get("candidate_operations", []),
+        "selected_operation_candidate": intent_details.get("selected_operation_candidate"),
+        "extracted_metadata": {
+            "working_memory": state.working_memory,
+            "return_to": state.return_to,
+        },
+        "violation_vector": [asdict(v) for v in state.violations],
         "plan": plan,
         "refs": refs,
-        "gate": {
-            "status": "pass" if not state.violations else "warn",
-            "checks": {
-                "vC": {"missing_fields": len(state.missing_fields)},
-                "vK": {"has_spec_refs": bool(refs.get("spec_refs"))},
-                "vO": {"evidence_written": True},
-            },
-        },
         "result": result,
     }
     ref = store.put_execution_record(state.state_id, idx, er)
@@ -179,7 +262,6 @@ class IntakeNode(BaseNode):
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        # normalize
         state.input_text = (state.input_text or "").strip()
         if not state.input_text:
             state.violations.append(Violation(code="V_UNRECOVERABLE", severity=3, details={"reason": "empty_input"}))
@@ -196,55 +278,109 @@ class ClassifyNode(BaseNode):
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        text = state.input_text
-        request_kind: Optional[str] = None
-        try:
-            details = self.llm.classify_intent_details(text)
-            state.task_type = details.get("label")
-            rk = details.get("request_kind")
-            # Persist the extra bit in metadata so downstream nodes can avoid keyword-hell.
-            if rk in ("action", "info"):
-                state.metadata["request_kind"] = rk
-                request_kind = rk
-            else:
-                state.metadata.pop("request_kind", None)
-        except Exception as e:
-            # fallback to deterministic stub-like classification
-            state.task_type = "Query"
-            state.metadata["classify_error"] = str(e)
+        _drop(state, "V_TASK_UNCLASSIFIED", "V_AMBIGUOUS_OPERATION", "V_CLASSIFICATION_UNCERTAIN")
 
-        intent_type = state.task_type if state.task_type in ("Query", "Request", "Incident", "Command") else "Query"
+        try:
+            details = self.llm.classify_intent_details(state.input_text)
+        except Exception as e:
+            state.violations.append(
+                Violation(code="V_LLM_RUNTIME_UNAVAILABLE", severity=3, details={"reason": str(e), "node": "Classify"})
+            )
+            details = {"label": "Query", "request_kind": None}
+
+        intent_type = details.get("label") if details.get("label") in {"Query", "Request", "Incident", "Command"} else "Query"
+        request_kind = details.get("request_kind") if details.get("request_kind") in {"action", "info"} else None
+        if request_kind is None and state.metadata.get("request_kind") in {"action", "info"}:
+            request_kind = str(state.metadata["request_kind"])
+        # Keep state consistency: action request_kind must be treated as Request intent.
+        if request_kind == "action" and intent_type != "Request":
+            intent_type = "Request"
+        hints = _classification_hints(state.input_text)
+        state.working_memory["classification_hints"] = hints
         state.task_type = intent_type
+
         referenced_packs = _route_referenced_packs(intent_type, request_kind)
-        spec_refs = _build_spec_refs(self.project_root, referenced_packs, text)
-        state.working_memory["intent_details"] = {"intent_type": intent_type, "request_kind": request_kind}
+        spec_refs = _build_spec_refs(self.project_root, referenced_packs, state.input_text)
+        candidate_operations, selected, confidence = _extract_candidate_operations(state.input_text)
+        clarified_op = str(state.working_memory.get("operation_name") or "").strip()
+        if clarified_op:
+            if clarified_op not in candidate_operations:
+                candidate_operations.insert(0, clarified_op)
+            selected = clarified_op
+            confidence = 1.0
+        uncertain_fields: list[dict[str, Any]] = []
+
+        # Do not overwrite classification by keyword rules.
+        # Instead, raise uncertainty and route to Clarify when action-like wording conflicts.
+        if bool(hints.get("action_like")) and request_kind != "action":
+            uncertain_fields.append({"path": "/intent/request_kind", "reason": "classification_conflict"})
+            state.missing_fields = [
+                MissingField(
+                    path="/intent/request_kind",
+                    prompt="この入力は実行依頼ですか？説明・相談ですか？（action/info）",
+                    type="string",
+                    required=True,
+                )
+            ]
+            state.return_to = "Classify"
+            state.violations.append(
+                Violation(
+                    code="V_CLASSIFICATION_UNCERTAIN",
+                    severity=2,
+                    details={
+                        "llm_intent_type": intent_type,
+                        "llm_request_kind": request_kind,
+                        "hint_signals": hints.get("signals", []),
+                    },
+                )
+            )
+
+        if intent_type == "Request" and request_kind == "action":
+            if not selected or confidence < 0.75:
+                uncertain_fields.append({"path": "/operation/name", "reason": "candidate_not_confirmed"})
+                state.missing_fields = [
+                    MissingField(
+                        path="/operation/name",
+                        prompt="実行するContract操作名を指定してください（例: POST /api/runs）",
+                        type="string",
+                        required=True,
+                    )
+                ]
+                state.return_to = "Classify"
+                state.violations.append(Violation(code="V_AMBIGUOUS_OPERATION", severity=3, details={"confidence": confidence}))
+
+        state.working_memory["intent_details"] = {
+            "request_kind": request_kind,
+            "candidate_operations": candidate_operations,
+            "selected_operation_candidate": selected,
+            "candidate_confidence": confidence,
+        }
+        state.working_memory["uncertain_fields"] = uncertain_fields
         state.working_memory["referenced_packs"] = referenced_packs
-        state.metadata["referenced_packs"] = referenced_packs
+        state.metadata["request_kind"] = request_kind
         state.metadata["spec_refs"] = spec_refs
+        state.metadata["referenced_packs"] = referenced_packs
 
         _append_execution_record(
             state=state,
             store=self.store,
             project_root=self.project_root,
             node="Classify",
-            plan=["Classify intent", "Resolve referenced packs", "Lookup spec headings"],
+            plan=["Classify intent", "Spec routing", "Extract operation candidates"],
             refs={
                 "spec_refs": spec_refs,
                 "referenced_packs": referenced_packs,
-                "contract_refs": [],
-                "runbook_refs": [],
+                "contract_candidate_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
             },
             result={
                 "status": "classified",
-                "summary": f"intent={intent_type} request_kind={request_kind}",
-                "violations": [asdict(v) for v in state.violations],
+                "intent_type": intent_type,
+                "classification_hints": hints,
+                "candidate_operations": candidate_operations,
+                "selected_operation_candidate": selected,
+                "candidate_confidence": confidence,
             },
         )
-
-        # clear classification violation
-        state.violations = [v for v in state.violations if v.code != "V_TASK_UNCLASSIFIED"]
-        if state.task_type is None:
-            state.violations.append(Violation(code="V_TASK_UNCLASSIFIED", severity=2, details={}))
         return state
 
 
@@ -258,192 +394,291 @@ class FeasibilityCheckNode(BaseNode):
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        state.violations = [v for v in state.violations if v.code != "V_MISSING_FIELDS"]
+        _drop(state, "V_MISSING_FIELDS")
         state.missing_fields = []
         state.return_to = None
 
-        request_kind = state.metadata.get("request_kind")
-        feasibility_result: dict[str, Any] = {"mode": "skip", "reason": "not_request_action"}
+        details = state.working_memory.get("intent_details", {}) if isinstance(state.working_memory.get("intent_details"), dict) else {}
+        request_kind = details.get("request_kind")
+
         if state.task_type == "Request" and request_kind == "action":
-            contract_ctx = state.metadata.get("contract_excerpt")
-            contract_text = contract_ctx if isinstance(contract_ctx, str) else ""
-            pending = state.metadata.get("pending_operation")
-            confirm = _parse_confirm(state.working_memory.get("confirm"))
+            selected = details.get("selected_operation_candidate")
+            confidence = float(details.get("candidate_confidence", 0.0) or 0.0)
+            chosen_name = str(state.working_memory.get("operation_name") or "").strip()
+            target = str(state.working_memory.get("target") or "").strip()
+            confirm = _parse_confirm(state.working_memory.get("operation_confirm") or state.working_memory.get("confirm"))
+            contract_context = str(state.metadata.get("contract_excerpt") or "")
 
-            if isinstance(pending, dict) and isinstance(pending.get("operation"), str):
-                pending_op = pending["operation"]
-                if confirm is True:
-                    state.metadata["validated_operation"] = pending_op
-                    state.metadata.pop("pending_operation", None)
-                    state.working_memory.setdefault("operation", {})
-                    if isinstance(state.working_memory["operation"], dict):
-                        state.working_memory["operation"].update(
-                            {
-                                "type": "contract_validated_action",
-                                "name": pending_op,
-                                "target": pending_op,
-                            }
-                        )
-                    feasibility_result = {
-                        "mode": "confirm",
-                        "executable": True,
-                        "operation": pending_op,
-                        "reason": "confirmed_by_user",
-                    }
-                elif confirm is False:
-                    state.metadata.pop("pending_operation", None)
-                    state.working_memory.pop("confirm", None)
+            if chosen_name:
+                assessed = self.llm.assess_action_feasibility(
+                    input_text=state.input_text,
+                    target=chosen_name,
+                    contract_context=contract_context,
+                )
+                if assessed.get("executable"):
+                    op = str(assessed.get("operation") or chosen_name).strip()
+                    selected = op
+                    details["selected_operation_candidate"] = op
+                    details["candidate_confidence"] = 1.0
+                    details["candidate_operations"] = list(dict.fromkeys([*details.get("candidate_operations", []), op]))
+                    confidence = 1.0
+                else:
+                    mfs = assessed.get("missing_fields")
+                    if not isinstance(mfs, list):
+                        mfs = []
                     state.missing_fields = [
                         MissingField(
-                            path="/operation/name",
-                            prompt="実行するContract操作名を指定してください（例: GET /health）",
-                            type="string",
-                            required=True,
+                            path=str(mf.get("path", "/operation/name")),
+                            prompt=str(mf.get("prompt", "実行したい内容をもう少し具体的に教えてください（対象/操作）")),
+                            type=str(mf.get("type", "string")),
+                            required=bool(mf.get("required", True)),
                         )
+                        for mf in mfs
+                        if isinstance(mf, dict)
                     ]
-                    state.return_to = "FeasibilityCheck"
-                    state.violations.append(
-                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "candidate_rejected"})
-                    )
-                    feasibility_result = {"mode": "confirm", "executable": False, "reason": "candidate_rejected"}
-                else:
-                    state.missing_fields = [
-                        MissingField(
-                            path="/operation/confirm",
-                            prompt=f"推定操作は「{pending_op}」です。この操作で実行しますか？ (yes/no)",
-                            type="string",
-                            required=True,
-                        )
-                    ]
-                    state.return_to = "FeasibilityCheck"
-                    state.violations.append(
-                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "await_confirm"})
-                    )
-                    feasibility_result = {"mode": "confirm", "executable": False, "reason": "await_confirm"}
-            else:
-                action_text: Optional[str] = None
-                if isinstance(state.working_memory.get("name"), str) and state.working_memory.get("name", "").strip():
-                    action_text = state.working_memory.get("name", "").strip()
-                elif isinstance(state.working_memory.get("target"), str) and state.working_memory.get("target", "").strip():
-                    action_text = state.working_memory.get("target", "").strip()
-
-                if action_text:
-                    assessed = self.llm.assess_action_feasibility(
-                        input_text=state.input_text,
-                        target=action_text,
-                        contract_context=contract_text,
-                    )
-                    feasibility_result = assessed
-                    if assessed.get("executable"):
-                        op = assessed.get("operation")
-                        state.metadata["validated_operation"] = op
-                        state.metadata.pop("pending_operation", None)
-                        state.working_memory.setdefault("operation", {})
-                        if isinstance(state.working_memory["operation"], dict):
-                            state.working_memory["operation"].update(
-                                {
-                                    "type": "contract_validated_action",
-                                    "name": op,
-                                    "target": action_text,
-                                }
-                            )
-                    else:
-                        mfs = assessed.get("missing_fields")
-                        if not isinstance(mfs, list):
-                            mfs = []
-                        state.missing_fields = [
-                            MissingField(
-                                path=str(mf.get("path", "/operation/name")),
-                                prompt=str(mf.get("prompt", "Contract Packに定義された操作名を指定してください")),
-                                type=str(mf.get("type", "string")),
-                                required=bool(mf.get("required", True)),
-                            )
-                            for mf in mfs
-                            if isinstance(mf, dict)
-                        ]
-                        if not state.missing_fields:
-                            state.missing_fields = [
-                                MissingField(
-                                    path="/operation/name",
-                                    prompt="Contract Packに定義された操作名を指定してください",
-                                    type="string",
-                                    required=True,
-                                )
-                            ]
-                        state.return_to = "FeasibilityCheck"
-                        state.violations.append(
-                            Violation(
-                                code="V_MISSING_FIELDS",
-                                severity=2,
-                                details={"count": len(state.missing_fields), "reason": assessed.get("reason")},
-                            )
-                        )
-                else:
-                    inferred = self.llm.infer_operation_candidate(
-                        input_text=state.input_text,
-                        contract_context=contract_text,
-                    )
-                    op = inferred.get("operation")
-                    conf = float(inferred.get("confidence", 0.0))
-                    if isinstance(op, str) and op and conf >= 0.8:
-                        state.metadata["pending_operation"] = inferred
-                        state.missing_fields = [
-                            MissingField(
-                                path="/operation/confirm",
-                                prompt=f"推定操作は「{op}」です。この操作で実行しますか？ (yes/no)",
-                                type="string",
-                                required=True,
-                            )
-                        ]
-                        feasibility_result = {
-                            "mode": "infer",
-                            "executable": False,
-                            "operation": op,
-                            "confidence": conf,
-                            "reason": inferred.get("reason"),
-                        }
-                    else:
+                    if not state.missing_fields:
                         state.missing_fields = [
                             MissingField(
                                 path="/operation/name",
-                                prompt="実行するContract操作名を指定してください（例: GET /health）",
+                                prompt="実行したい内容をもう少し具体的に教えてください（対象/操作）",
                                 type="string",
                                 required=True,
                             )
                         ]
-                        feasibility_result = {
-                            "mode": "infer",
-                            "executable": False,
-                            "operation": op,
-                            "confidence": conf,
-                            "reason": inferred.get("reason", "no_candidate"),
-                        }
                     state.return_to = "FeasibilityCheck"
                     state.violations.append(
-                        Violation(
-                            code="V_MISSING_FIELDS",
-                            severity=2,
-                            details={"count": len(state.missing_fields), "reason": feasibility_result.get("reason")},
-                        )
+                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": len(state.missing_fields), "reason": "operation_not_confirmed"})
                     )
+                    _append_execution_record(
+                        state=state,
+                        store=self.store,
+                        project_root=self.project_root,
+                        node="FeasibilityCheck",
+                        plan=["Validate provided operation against contract", "Request clarification"],
+                        refs={
+                            "spec_refs": state.metadata.get("spec_refs", []),
+                            "referenced_packs": state.metadata.get("referenced_packs", []),
+                            "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
+                        },
+                        result={"status": "needs_clarification", "reason": "operation_not_confirmed"},
+                    )
+                    return state
+
+            if not selected or confidence < 0.75:
+                state.missing_fields = [
+                    MissingField(
+                        path="/operation/name",
+                        prompt="実行するContract操作名を指定してください（例: POST /api/runs）",
+                        type="string",
+                        required=True,
+                    )
+                ]
+            elif confirm is not True:
+                state.missing_fields = [
+                    MissingField(
+                        path="/operation/confirm",
+                        prompt=f"推定操作は「{selected}」です。この操作で実行しますか？ (yes/no)",
+                        type="string",
+                        required=True,
+                    )
+                ]
+            elif not target:
+                state.missing_fields = [
+                    MissingField(
+                        path="/operation/target",
+                        prompt="対象は何ですか",
+                        type="string",
+                        required=True,
+                    )
+                ]
+            else:
+                state.metadata["validated_operation"] = selected
+                state.working_memory["operation"] = {
+                    "name": selected,
+                    "target": target,
+                    "type": "contract_validated_action",
+                }
+                state.working_memory["uncertain_fields"] = []
+                _drop(state, "V_AMBIGUOUS_OPERATION")
+
+            if state.missing_fields:
+                state.return_to = "FeasibilityCheck"
+                state.violations.append(
+                    Violation(code="V_MISSING_FIELDS", severity=2, details={"count": len(state.missing_fields)})
+                )
 
         _append_execution_record(
             state=state,
             store=self.store,
             project_root=self.project_root,
             node="FeasibilityCheck",
-            plan=["Resolve required slots from contract", "Check slot fulfillment", "Decide clarify/pass"],
+            plan=["Resolve required slots", "Fail-closed if ambiguous", "Set return_to"],
             refs={
                 "spec_refs": state.metadata.get("spec_refs", []),
                 "referenced_packs": state.metadata.get("referenced_packs", []),
-                "contract_refs": ["specs/contract_pack/contract_pack.md#23-post-apirunsrun_idresume"],
-                "runbook_refs": [],
+                "contract_refs": ["specs/contract_pack/contract_pack.md#22-get-apirunsrun_id"],
             },
             result={
                 "status": "needs_clarification" if state.missing_fields else "pass",
                 "missing_fields": [asdict(mf) for mf in state.missing_fields],
                 "return_to": state.return_to,
-                "feasibility": feasibility_result,
+            },
+        )
+        return state
+
+
+class ClarifyNode(BaseNode):
+    node_type = "Clarify"
+
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
+        self.llm = llm
+        self.store = store
+        self.project_root = project_root
+
+    def run(self, state: NodeState) -> NodeState:
+        state.counters["node_visits"] += 1
+        state.counters["clarify_attempts"] = state.counters.get("clarify_attempts", 0) + 1
+        state.return_to = state.return_to or "FeasibilityCheck"
+
+        if state.counters["clarify_attempts"] > 5:
+            state.working_memory["exit_reason"] = "unresolved"
+            state.working_memory["triage_category_if_failed"] = "missing_clarification"
+            state.violations.append(Violation(code="V_UNRECOVERABLE", severity=3, details={"reason": "clarify_limit"}))
+            _append_execution_record(
+                state=state,
+                store=self.store,
+                project_root=self.project_root,
+                node="Clarify",
+                plan=["Bounded clarify attempts"],
+                refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
+                result={"status": "unresolved", "clarify_attempt_count": state.counters["clarify_attempts"]},
+            )
+            return state
+
+        provided = state.working_memory.pop("clarify_answers", None)
+        if isinstance(provided, dict) and provided:
+            _drop(state, "V_AWAITING_USER", "V_MISSING_FIELDS")
+            state.working_memory["last_clarify_answer"] = provided
+            if _is_user_exit(provided):
+                state.working_memory["exit_reason"] = "user_exit"
+                state.working_memory["triage_category_if_failed"] = "missing_clarification"
+                state.violations.append(Violation(code="V_USER_EXIT", severity=1, details={"reason": "user_exit"}))
+                _append_execution_record(
+                    state=state,
+                    store=self.store,
+                    project_root=self.project_root,
+                    node="Clarify",
+                    plan=["Normalize clarify answer", "Stop by user exit"],
+                    refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
+                    result={
+                        "status": "user_exit",
+                        "clarify_answer_raw": provided,
+                        "clarify_answer_metadata": {"user_exit": True},
+                        "return_to": None,
+                    },
+                )
+                return state
+
+            metadata: dict[str, Any] = {}
+            op_name = str(provided.get("operation_name") or provided.get("name") or "").strip()
+            target = str(provided.get("target") or "").strip()
+            confirm = _parse_confirm(provided.get("operation_confirm") or provided.get("confirm"))
+            if op_name:
+                metadata["operation_name"] = op_name
+                state.working_memory["operation_name"] = op_name
+                metadata["request_kind"] = "action"
+                state.metadata["request_kind"] = "action"
+                details = state.working_memory.get("intent_details")
+                if not isinstance(details, dict):
+                    details = {}
+                    state.working_memory["intent_details"] = details
+                details["request_kind"] = "action"
+            request_kind = str(provided.get("request_kind") or "").strip().lower()
+            if request_kind in {"action", "info"}:
+                metadata["request_kind"] = request_kind
+                state.metadata["request_kind"] = request_kind
+                details = state.working_memory.get("intent_details")
+                if not isinstance(details, dict):
+                    details = {}
+                    state.working_memory["intent_details"] = details
+                details["request_kind"] = request_kind
+            if target:
+                metadata["target"] = target
+                state.working_memory["target"] = target
+            if confirm is not None:
+                metadata["operation_confirm"] = "yes" if confirm else "no"
+                state.working_memory["operation_confirm"] = "yes" if confirm else "no"
+
+            state.working_memory["clarify_answer_metadata"] = metadata
+            state.working_memory["exit_reason"] = "processable"
+            state.missing_fields = []
+            _append_execution_record(
+                state=state,
+                store=self.store,
+                project_root=self.project_root,
+                node="Clarify",
+                plan=["Normalize clarify answer", "Update governed state", "Return via return_to"],
+                refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
+                result={
+                    "status": "answered",
+                    "clarify_answer_raw": provided,
+                    "clarify_answer_metadata": metadata,
+                    "updated_missing_fields": [asdict(mf) for mf in state.missing_fields],
+                    "updated_uncertain_fields": state.working_memory.get("uncertain_fields", []),
+                    "updated_violation_vector": [asdict(v) for v in state.violations],
+                    "return_to": state.return_to,
+                },
+            )
+            return state
+
+        mode = "slot_filling"
+        if _has(state, "V_AMBIGUOUS_OPERATION"):
+            mode = "disambiguation"
+        if _has(state, "V_POLICY_BLOCK"):
+            mode = "policy"
+        goal = {
+            "disambiguation": "execute前に候補操作を確定する",
+            "slot_filling": "実行に必要な必須項目を充足する",
+            "policy": "policy条件を満たす実行計画に修正する",
+        }[mode]
+        priority_queue = [mf.path for mf in state.missing_fields] + [
+            str(x.get("path")) for x in state.working_memory.get("uncertain_fields", []) if isinstance(x, dict)
+        ]
+        state.working_memory["clarify_mode"] = mode
+        state.working_memory["clarify_goal"] = goal
+        state.working_memory["clarify_priority_queue"] = priority_queue
+
+        missing_for_llm = [asdict(mf) for mf in state.missing_fields]
+        try:
+            qs = self.llm.generate_clarify_questions(state.input_text, missing_for_llm)
+        except Exception as e:
+            state.violations.append(
+                Violation(code="V_LLM_RUNTIME_UNAVAILABLE", severity=3, details={"reason": str(e), "node": "Clarify"})
+            )
+            state.working_memory["triage_category_if_failed"] = "llm_runtime_unavailable"
+            qs = []
+        if not qs:
+            qs = [mf.prompt for mf in state.missing_fields] or ["不足情報を教えてください"]
+
+        state.working_memory["clarify_questions"] = qs
+        state.working_memory["last_clarify_question"] = qs[0]
+        state.working_memory["exit_reason"] = "unresolved"
+        _drop(state, "V_AWAITING_USER")
+        state.violations.append(Violation(code="V_AWAITING_USER", severity=1, details={"reason": "needs_user_input"}))
+        _append_execution_record(
+            state=state,
+            store=self.store,
+            project_root=self.project_root,
+            node="Clarify",
+            plan=["Choose clarify_mode", "Ask minimal question", "Pause for resume"],
+            refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
+            result={
+                "status": "needs_user_input",
+                "clarify_mode": mode,
+                "clarify_goal": goal,
+                "clarify_attempt_count": state.counters["clarify_attempts"],
+                "clarify_question": qs,
+                "return_to": state.return_to,
             },
         )
         return state
@@ -452,16 +687,22 @@ class FeasibilityCheckNode(BaseNode):
 class PolicyGateNode(BaseNode):
     node_type = "PolicyGate"
 
-    def __init__(self, store: EvidenceStore, project_root: Path):
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
+        self.llm = llm
         self.store = store
         self.project_root = project_root
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        text = state.input_text
-        # Demo policy: any mention of delete or prod write is blocked
-        if any(k in text for k in ["削除", "消して", "本番", "prod"]):
-            state.violations.append(Violation(code="V_POLICY_BLOCK", severity=3, details={"rule": "prohibited_keywords"}))
+        policy_context = str(state.metadata.get("policy_excerpt") or "")
+        decision = self.llm.policy_gate_check(
+            input_text=state.input_text,
+            policy_context=policy_context,
+            request_kind=str(state.metadata.get("request_kind") or ""),
+        )
+        if decision.get("decision") == "block":
+            state.violations.append(Violation(code="V_POLICY_BLOCK", severity=3, details={"rule": decision.get("reason", "policy_block")}))
+
         _append_execution_record(
             state=state,
             store=self.store,
@@ -471,12 +712,11 @@ class PolicyGateNode(BaseNode):
             refs={
                 "spec_refs": state.metadata.get("spec_refs", []),
                 "referenced_packs": state.metadata.get("referenced_packs", []),
-                "contract_refs": [],
                 "runbook_refs": ["specs/ops_pack/policy.md#policy-pack-v1"],
             },
             result={
                 "status": "blocked" if _has(state, "V_POLICY_BLOCK") else "pass",
-                "violations": [asdict(v) for v in state.violations],
+                "policy_decision": decision.get("decision", "allow"),
             },
         )
         return state
@@ -493,78 +733,39 @@ class ExecuteNode(BaseNode):
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         request_kind = state.metadata.get("request_kind")
-
-        # If a target exists, include it in the execution context so the LLM can respond consistently.
-        target = state.working_memory.get("target")
-        if state.task_type == "Request" and request_kind == "action" and isinstance(target, str) and target.strip():
-            state.working_memory.setdefault("operation", {})
-            if isinstance(state.working_memory["operation"], dict):
-                state.working_memory["operation"].update(
-                    {
-                        "type": state.working_memory["operation"].get("type", "demo_action"),
-                        "name": state.working_memory["operation"].get("name", state.metadata.get("validated_operation")),
-                        "target": target.strip(),
-                        "raw_request": state.input_text,
-                    }
+        if state.task_type == "Request" and request_kind == "action":
+            if not state.metadata.get("validated_operation"):
+                state.violations.append(
+                    Violation(code="V_CONTRACT_MISMATCH", severity=3, details={"reason": "operation_not_validated"})
                 )
+                _append_execution_record(
+                    state=state,
+                    store=self.store,
+                    project_root=self.project_root,
+                    node="Execute",
+                    plan=["Fail-closed on unresolved action"],
+                    refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
+                    result={"status": "blocked", "reason": "operation_not_validated"},
+                )
+                return state
 
-        # Produce an answer/result via LLM (or stub)
         try:
-            spec_excerpt = None
-            if isinstance(state.metadata.get("spec_excerpt"), str):
-                spec_excerpt = state.metadata.get("spec_excerpt")
-            # Provide a minimal structured context in the user text.
+            target = state.working_memory.get("target")
             user_text = state.input_text
             if isinstance(target, str) and target.strip():
                 user_text = f"{state.input_text}\nTarget: {target.strip()}"
             state.working_memory["result"] = self.llm.answer(
                 user_text,
                 state.task_type or "Query",
-                spec_context=spec_excerpt,
+                spec_context=state.metadata.get("spec_excerpt") if isinstance(state.metadata.get("spec_excerpt"), str) else None,
             )
             state.metadata["llm_used"] = True
-        except LLMRateLimitError as e:
-            # Friendly, demo-oriented message (no curl needed)
-            wait_hint = "数秒待ってから再実行してください。"
-            if e.retry_after_s is not None:
-                wait_hint = f"{int(e.retry_after_s)}秒ほど待ってから再実行してください。"
-            state.working_memory["result"] = (
-                "[llm_error_fallback] OpenAI側でリクエスト制限(429)に当たりました。"
-                f" {wait_hint}（頻繁に出る場合は OpenAI の利用上限/課金/Rate Limit を確認してください）"
-            )
+        except (LLMRateLimitError, LLMTransientError, Exception) as e:
             state.metadata["llm_used"] = False
-            state.metadata["llm_error"] = {
-                "type": "rate_limit",
-                "status_code": e.status_code,
-                "retry_after_s": e.retry_after_s,
-                "request_id": e.request_id,
-                "attempts": e.attempts,
-            }
-            state.violations.append(
-                Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_rate_limited"})
-            )
-        except LLMTransientError as e:
-            state.working_memory["result"] = (
-                f"[llm_error_fallback] 外部LLMが一時的に不安定です(HTTP {e.status_code})。"
-                " 少し待ってから再実行してください。"
-            )
-            state.metadata["llm_used"] = False
-            state.metadata["llm_error"] = {
-                "type": "transient",
-                "status_code": e.status_code,
-                "request_id": e.request_id,
-                "attempts": e.attempts,
-            }
-            state.violations.append(
-                Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_transient_error"})
-            )
-        except Exception as e:
+            state.metadata["llm_error"] = str(e)
             state.working_memory["result"] = f"[llm_error_fallback] {e}"
-            state.metadata["llm_used"] = False
-            state.metadata["llm_error"] = {"type": "unknown", "message": str(e)}
             state.violations.append(Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_error"}))
 
-        state.metadata["result_type"] = "text"
         _append_execution_record(
             state=state,
             store=self.store,
@@ -575,12 +776,8 @@ class ExecuteNode(BaseNode):
                 "spec_refs": state.metadata.get("spec_refs", []),
                 "referenced_packs": state.metadata.get("referenced_packs", []),
                 "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
-                "runbook_refs": [],
             },
-            result={
-                "status": "error" if _has(state, "V_EXECUTION_ERROR") else "ok",
-                "result_type": state.metadata.get("result_type"),
-            },
+            result={"status": "error" if _has(state, "V_EXECUTION_ERROR") else "ok"},
         )
         return state
 
@@ -594,7 +791,6 @@ class VerifyNode(BaseNode):
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
-        # Demo verify: require result field
         if "result" not in state.working_memory:
             state.violations.append(Violation(code="V_METADATA_INVALID", severity=2, details={"missing": "result"}))
         _append_execution_record(
@@ -603,90 +799,11 @@ class VerifyNode(BaseNode):
             project_root=self.project_root,
             node="Verify",
             plan=["Verify execution result completeness"],
-            refs={
-                "spec_refs": state.metadata.get("spec_refs", []),
-                "referenced_packs": state.metadata.get("referenced_packs", []),
-                "contract_refs": [],
-                "runbook_refs": [],
-            },
-            result={
-                "status": "warn" if _has(state, "V_METADATA_INVALID") else "pass",
-                "violations": [asdict(v) for v in state.violations],
-            },
+            refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
+            result={"status": "warn" if _has(state, "V_METADATA_INVALID") else "pass"},
         )
         return state
 
-
-class ClarifyNode(BaseNode):
-    node_type = "Clarify"
-
-    def __init__(
-        self,
-        llm: LLMClient,
-        store: EvidenceStore,
-        project_root: Path,
-        answer_provider: Optional[Callable[[NodeState], dict[str, Any]]] = None,
-    ):
-        self.llm = llm
-        self.store = store
-        self.project_root = project_root
-        self.answer_provider = answer_provider
-
-    def run(self, state: NodeState) -> NodeState:
-        state.counters["node_visits"] += 1
-        state.counters["clarify_attempts"] = state.counters.get("clarify_attempts", 0) + 1
-
-        # If user answers are provided, merge and continue
-        provided = state.working_memory.pop("clarify_answers", None)
-        if isinstance(provided, dict) and provided:
-            for k, v in provided.items():
-                state.working_memory[k] = v
-            state.missing_fields = []
-            state.violations = [v for v in state.violations if v.code != "V_MISSING_FIELDS"]
-            state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
-            _append_execution_record(
-                state=state,
-                store=self.store,
-                project_root=self.project_root,
-                node="Clarify",
-                plan=["Apply user-provided clarify answers", "Return to requested node"],
-                refs={
-                    "spec_refs": state.metadata.get("spec_refs", []),
-                    "referenced_packs": state.metadata.get("referenced_packs", []),
-                    "contract_refs": [],
-                    "runbook_refs": [],
-                },
-                result={"status": "answered", "applied_fields": sorted(provided.keys())},
-            )
-            return state
-
-        # Otherwise: generate questions and pause
-        try:
-            state.working_memory["clarify_questions"] = self.llm.generate_clarify_questions(
-                state.input_text,
-                [mf.__dict__ for mf in state.missing_fields],
-            )
-        except Exception as e:
-            state.working_memory["clarify_questions"] = [mf.prompt for mf in state.missing_fields]
-            state.metadata["clarify_llm_error"] = str(e)
-
-        state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
-        state.violations.append(Violation(code="V_AWAITING_USER", severity=1, details={"reason": "needs_user_input"}))
-        _append_execution_record(
-            state=state,
-            store=self.store,
-            project_root=self.project_root,
-            node="Clarify",
-            plan=["Generate clarify questions", "Pause for user input"],
-            refs={
-                "spec_refs": state.metadata.get("spec_refs", []),
-                "referenced_packs": state.metadata.get("referenced_packs", []),
-                "contract_refs": [],
-                "runbook_refs": [],
-            },
-            result={"status": "needs_user_input", "missing_fields": [asdict(mf) for mf in state.missing_fields]},
-        )
-        return state
 
 class AuditNode(BaseNode):
     node_type = "Audit"
@@ -702,49 +819,33 @@ class AuditNode(BaseNode):
             store=self.store,
             project_root=self.project_root,
             node="Audit",
-            plan=[
-                "Classify intent",
-                "Apply policy gate",
-                "Execute node",
-                "Verify",
-                "Write evidence",
-            ],
+            plan=["Persist audit trail"],
             refs={
                 "spec_refs": state.metadata.get("spec_refs", []),
                 "referenced_packs": state.metadata.get("referenced_packs", []),
                 "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
                 "runbook_refs": ["specs/ops_pack/runbooks.md#1-question-runbook"],
             },
-            result={
-                "status": "done" if not state.violations else "warn",
-                "summary": state.working_memory.get("result"),
-                "violations": [asdict(v) for v in state.violations],
-            },
+            result={"status": "done" if not state.violations else "warn"},
         )
         return state
 
 
 class Router:
-    """Priority-based routing. Matches the v0 priorities from the framework draft."""
-
     def choose_next(self, state: NodeState, current: NodeType) -> NodeType:
-        # Terminal conditions
-        if _has(state, "V_UNRECOVERABLE"):
+        if any(v.code in FAIL_CODES for v in state.violations):
             return "Fail"
-        if _has(state, "V_POLICY_BLOCK"):
-            return "Fail"
-        if _has(state, "V_EXECUTION_ERROR"):
-            return "Fail"
-
-        # Awaiting user input pauses the run
         if _has(state, "V_AWAITING_USER"):
             return "Done"
 
-        # Clarify has precedence
-        if _has(state, "V_MISSING_FIELDS"):
+        if current == "Clarify":
+            if state.working_memory.get("exit_reason") == "reclassify_needed":
+                return "Classify"
+            return state.return_to or "FeasibilityCheck"
+
+        if _has(state, "V_MISSING_FIELDS") or _has(state, "V_AMBIGUOUS_OPERATION") or _has(state, "V_CLASSIFICATION_UNCERTAIN"):
             return "Clarify"
 
-        # Core flow
         if current == "Intake":
             return "Classify"
         if current == "Classify":
@@ -759,11 +860,6 @@ class Router:
             return "Audit"
         if current == "Audit":
             return "Done"
-
-        # Clarify returns
-        if current == "Clarify":
-            return state.return_to or "FeasibilityCheck"
-
         return "Done"
 
 
@@ -773,7 +869,6 @@ class GovernanceRuntime:
         store: EvidenceStore,
         project_root: Path,
         llm_cfg: Optional[LLMConfig] = None,
-        clarify_answer_provider: Optional[Callable[[NodeState], dict[str, Any]]] = None,
     ) -> None:
         self.store = store
         self.project_root = project_root
@@ -784,47 +879,44 @@ class GovernanceRuntime:
             "Intake": IntakeNode(),
             "Classify": ClassifyNode(self.llm, store, project_root),
             "FeasibilityCheck": FeasibilityCheckNode(self.llm, store, project_root),
-            "PolicyGate": PolicyGateNode(store, project_root),
+            "Clarify": ClarifyNode(self.llm, store, project_root),
+            "PolicyGate": PolicyGateNode(self.llm, store, project_root),
             "Execute": ExecuteNode(self.llm, store, project_root),
             "Verify": VerifyNode(store, project_root),
-            "Clarify": ClarifyNode(self.llm, store, project_root, clarify_answer_provider),
             "Audit": AuditNode(store, project_root),
         }
 
     def run_until_done(self, state: NodeState, max_steps: int = 20) -> tuple[NodeState, list[dict[str, Any]], str]:
         trace: list[dict[str, Any]] = []
         current: NodeType = "Intake"
-        status: str = "running"
+        status = "running"
 
-        # Stamp LLM config in state metadata for UI/demo transparency
         if "llm" not in state.metadata:
             state.metadata["llm"] = {
-                "provider": getattr(self.llm.cfg, "provider", "stub"),
-                "model": getattr(self.llm.cfg, "model", ""),
-                "base_url": getattr(self.llm.cfg, "base_url", ""),
-                "external": getattr(self.llm.cfg, "provider", "stub") != "stub",
+                "provider": self.llm.cfg.provider,
+                "model": self.llm.cfg.model,
+                "base_url": self.llm.cfg.base_url,
+                "external": self.llm.cfg.provider != "stub",
             }
 
-        # Load a small spec excerpt once for grounding the demo answer.
-        # This makes Demo-1 noticeably different from a generic chatbot response.
         if "spec_excerpt" not in state.metadata:
             try:
                 p = self.project_root / "specs" / "spec_pack" / "spec_pack.md"
-                txt = p.read_text(encoding="utf-8")
-                state.metadata["spec_excerpt"] = txt[:2500]
+                state.metadata["spec_excerpt"] = p.read_text(encoding="utf-8")[:2500]
                 state.metadata["specs_used"] = True
             except Exception:
                 state.metadata["spec_excerpt"] = ""
                 state.metadata["specs_used"] = False
-        if "contract_excerpt" not in state.metadata:
+        if "policy_excerpt" not in state.metadata:
             try:
-                p = self.project_root / "specs" / "contract_pack" / "contract_pack.md"
-                txt = p.read_text(encoding="utf-8")
-                state.metadata["contract_excerpt"] = txt[:3500]
-                state.metadata["contracts_used"] = True
+                p1 = self.project_root / "specs" / "ops_pack" / "policy.md"
+                p2 = self.project_root / "specs" / "ops_pack" / "ops_pack.md"
+                text = p1.read_text(encoding="utf-8")[:1800]
+                if p2.exists():
+                    text += "\n\n" + p2.read_text(encoding="utf-8")[:1200]
+                state.metadata["policy_excerpt"] = text
             except Exception:
-                state.metadata["contract_excerpt"] = ""
-                state.metadata["contracts_used"] = False
+                state.metadata["policy_excerpt"] = ""
 
         for step in range(1, max_steps + 1):
             trace.append({"step": step, "node": current})
@@ -837,28 +929,19 @@ class GovernanceRuntime:
                 continue
 
             state = node.run(state)
-            # Audit node writes evidence; also write per-step record for other nodes (optional later)
-
             next_node = self.router.choose_next(state, current)
             if next_node == "Done":
-                if _has(state, "V_AWAITING_USER"):
-                    status = "needs_clarification"
-                else:
-                    status = "done"
+                status = "needs_clarification" if _has(state, "V_AWAITING_USER") else "done"
                 trace.append({"step": step + 1, "node": "Done"})
                 break
             if next_node == "Fail":
                 status = "failed"
                 trace.append({"step": step + 1, "node": "Fail"})
                 break
-
-            # Clarify status is exposed if we stop on Clarify without answers
             if next_node == "Clarify" and current != "Clarify":
                 status = "needs_clarification"
-
             current = next_node
 
-        # expose LLM call counts for evidence/UI
-        state.metadata["llm_calls"] = getattr(self.llm, "calls", 0)
-        state.metadata["llm_external_calls"] = getattr(self.llm, "external_calls", 0)
+        state.metadata["llm_calls"] = self.llm.calls
+        state.metadata["llm_external_calls"] = self.llm.external_calls
         return state, trace, status

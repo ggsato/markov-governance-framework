@@ -19,7 +19,7 @@ router = APIRouter(prefix="/api", tags=["runs"])
 class RunOptions(BaseModel):
     max_steps: int = Field(default=20, ge=1, le=200)
     # LLM configuration for the demo
-    llm_provider: ProviderName = Field(default="stub")
+    llm_provider: ProviderName = Field(default="openai_compatible")
     llm_model: str = Field(default="gpt-4.1-mini")
     llm_base_url: str = Field(default="https://api.openai.com/v1")
     llm_api_key_env: str = Field(default="OPENAI_API_KEY")
@@ -53,6 +53,15 @@ def _runtime(opts: RunOptions) -> GovernanceRuntime:
     return GovernanceRuntime(store=store, project_root=project_root, llm_cfg=llm_cfg)
 
 
+def _validate_llm_runtime(opts: RunOptions) -> None:
+    if opts.llm_provider != "openai_compatible":
+        return
+    import os
+
+    if not os.getenv(opts.llm_api_key_env, "").strip():
+        raise _api_error(500, "llm_runtime_unavailable", f"missing api key env: {opts.llm_api_key_env}")
+
+
 @router.post("/runs")
 async def create_run(req: RunCreateRequest):
     input_text = (req.input_text or "").strip()
@@ -62,6 +71,7 @@ async def create_run(req: RunCreateRequest):
     run_id = "run_" + uuid.uuid4().hex[:12]
     state = NodeState(state_id="st_" + uuid.uuid4().hex[:12], input_text=input_text)
 
+    _validate_llm_runtime(req.run_options)
     rt = _runtime(req.run_options)
     final_state, trace, status = rt.run_until_done(state, max_steps=req.run_options.max_steps)
 
@@ -99,6 +109,7 @@ async def resume_run(run_id: str, req: RunResumeRequest):
     state.violations = [v for v in state.violations if v.code != "V_AWAITING_USER"]
     # attach answers then rerun
     state.working_memory["clarify_answers"] = req.clarify_answers or {}
+    _validate_llm_runtime(req.run_options)
     rt = _runtime(req.run_options)
     final_state, trace, status = rt.run_until_done(state, max_steps=req.run_options.max_steps)
     payload.update({"status": status, "final_state": final_state, "trace": trace})

@@ -20,7 +20,7 @@ router = APIRouter(tags=["ui"])
 
 def _get_llm_provider_from_cookie(request: Request) -> str:
     p = (request.cookies.get("llm_provider") or "").strip()
-    return p if p in {"stub", "openai_compatible"} else "stub"
+    return p if p in {"stub", "openai_compatible"} else "openai_compatible"
 
 
 def _ui_run_options(request: Request) -> RunOptions:

@@ -27,3 +27,5 @@ pytest -q
 ## フロント実装方針
 
 FastAPI + サーバレンダリングHTML + Tailwind CDN を採用し、最短実装で2020年代のUI最低品質を満たす構成にしています。
+
+Run API の `run_options` 省略時は Contract どおり `openai_compatible`（`gpt-4.1-mini` / `https://api.openai.com/v1`）を既定とし、ローカル検証時のみ `llm_provider=stub` を選択できます。

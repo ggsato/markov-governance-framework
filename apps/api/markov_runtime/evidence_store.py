@@ -59,18 +59,36 @@ class EvidenceStore:
             refs.append(f"file:{p.as_posix()}")
         return refs
 
-    def build_context_snapshot(self, project_root: Path, project_name: str) -> dict[str, Any]:
+    def build_context_snapshot(
+        self,
+        project_root: Path,
+        project_name: str,
+        llm_runtime: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         # Minimal snapshot per audit_schema.md
         specs_dir = project_root / "specs"
         def fp(rel: str) -> str:
             p = project_root / rel
             return _sha256_file(p) if p.exists() else "sha256:missing"
 
+        llm = llm_runtime or {
+            "provider": "openai_compatible",
+            "model": os.getenv("AI_MODEL", "gpt-4.1-mini"),
+            "base_url": "https://api.openai.com/v1",
+            "external": True,
+        }
+
         return {
             "schema_version": "1.0",
             "snapshot_id": f"cs_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
             "created_at": _now_iso(),
             "project": {"name": project_name, "stage": os.getenv("STAGE", "dev")},
+            "llm": {
+                "provider": llm.get("provider", "openai_compatible"),
+                "model": llm.get("model", "gpt-4.1-mini"),
+                "base_url": llm.get("base_url", "https://api.openai.com/v1"),
+                "external": bool(llm.get("external", True)),
+            },
             "ai": {
                 "model": os.getenv("AI_MODEL", "stub"),
                 "temperature": None,

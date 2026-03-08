@@ -12,7 +12,7 @@ ProviderName = Literal["stub", "openai_compatible"]
 
 @dataclass
 class LLMConfig:
-    provider: ProviderName = "stub"
+    provider: ProviderName = "openai_compatible"
     model: str = "gpt-4.1-mini"
     api_key_env: str = "OPENAI_API_KEY"
     base_url: str = "https://api.openai.com/v1"
@@ -231,6 +231,30 @@ class LLMClient:
         reason = str(payload.get("reason", "")).strip() or "candidate_inference"
         return {"operation": operation, "confidence": confidence, "reason": reason}
 
+    def policy_gate_check(self, *, input_text: str, policy_context: str, request_kind: str = "") -> dict[str, Any]:
+        if self.cfg.provider == "stub":
+            return self._stub_policy_gate_check(input_text=input_text, policy_context=policy_context, request_kind=request_kind)
+
+        payload = self._openai_compatible_chat_json(
+            system=(
+                "You are a strict policy gate for operator=AI governance. "
+                "Evaluate whether the request should be allowed now. "
+                "Return JSON only: {\"decision\":\"allow\"|\"block\"|\"needs_clarification\",\"reason\":\"string\"}. "
+                "If policy prohibits or requires approval not provided, return block."
+            ),
+            user=(
+                f"Input text: {input_text}\n"
+                f"Request kind: {request_kind}\n"
+                f"Policy context:\n{policy_context[:3000]}\n"
+                "Return JSON only."
+            ),
+        )
+        decision = str(payload.get("decision", "")).strip().lower()
+        if decision not in {"allow", "block", "needs_clarification"}:
+            decision = "allow"
+        reason = str(payload.get("reason", "")).strip() or "policy_check"
+        return {"decision": decision, "reason": reason}
+
     def _openai_compatible_chat_json(self, system: str, user: str) -> dict[str, Any]:
         """OpenAI-compatible JSON helper.
 
@@ -250,6 +274,10 @@ class LLMClient:
             return {}
 
     def _stub_classify_details(self, text: str) -> dict[str, Any]:
+        lowered = text.lower()
+        # Explicit framework/spec editing requests are treated as non-action in this demo.
+        if "classify" in lowered and "candidate_operations" in lowered:
+            return {"label": "Query", "request_kind": None}
         if any(k in text for k in ["障害", "バグ", "落ちる", "エラー"]):
             return {"label": "Incident", "request_kind": None}
         if any(k in text for k in ["しろ", "せよ", "今すぐ", "停止", "起動コマンド"]):
@@ -332,6 +360,43 @@ class LLMClient:
         if "run" in t and ("作成" in t or "実行" in t or "開始" in t):
             return {"operation": "POST /api/runs", "confidence": 0.8, "reason": "run_create_keyword"}
         return {"operation": None, "confidence": 0.2, "reason": "no_strong_signal"}
+
+    def _stub_policy_gate_check(self, *, input_text: str, policy_context: str, request_kind: str = "") -> dict[str, Any]:
+        import re
+
+        lowered = input_text.lower()
+        focus_lines = []
+        risk_anchors = ("prohibited", "two-step", "2段階", "delete", "prod", "重大操作", "書き込み", "権限変更", "支払い", "公開")
+        for line in policy_context.splitlines():
+            l = line.strip()
+            if not l:
+                continue
+            ll = l.lower()
+            if any(tag in ll for tag in risk_anchors):
+                focus_lines.append(l)
+
+        token_src = " ".join(focus_lines)
+        tokens = set(re.findall(r"[A-Za-z]{3,}|[ぁ-んァ-ン一-龠]{2,}", token_src))
+        expanded = set(tokens)
+        # Split long JP tokens into short chunks so terms like "本番" are detectable.
+        for tok in list(tokens):
+            if re.fullmatch(r"[ぁ-んァ-ン一-龠]{4,}", tok):
+                for n in (2, 3, 4):
+                    for i in range(0, len(tok) - n + 1):
+                        expanded.add(tok[i : i + n])
+        stop = {
+            "operator", "policy", "rules", "default", "stance", "approval", "without",
+            "request", "query", "incident", "command", "contract", "spec", "pack",
+            "禁止事項", "承認ルール",
+            "して", "する", "での", "なし", "ない", "です", "ます",
+            "確認", "承認", "実行", "操作", "必要", "段階", "場合", "明示", "良い", "これ",
+            "実行し", "実行して", "行し", "行して", "実行主体",
+        }
+        matches = [t for t in expanded if t not in stop and t.lower() in lowered]
+
+        if matches:
+            return {"decision": "block", "reason": f"policy_sensitive:{','.join(sorted(matches)[:5])}"}
+        return {"decision": "allow", "reason": "policy_ok"}
 
     def _openai_compatible_chat_text(self, system: str, user: str) -> str:
         # OpenAI-compatible: POST /chat/completions with messages; return assistant content
