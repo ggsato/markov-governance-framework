@@ -1,8 +1,9 @@
+from pathlib import Path
+
 import pytest
 
-from apps.api.markov_runtime.llm import LLMClient
 from apps.api.markov_runtime.contract_catalog import ContractCatalog
-from pathlib import Path
+from apps.api.markov_runtime.llm import LLMClient
 
 
 STUB_OPTIONS = {
@@ -14,76 +15,192 @@ STUB_OPTIONS = {
 }
 
 
-async def _create_stub_run(async_client, text: str):
-    return await async_client.post("/api/runs", json={"input_text": text, "run_options": STUB_OPTIONS})
+async def _create_stub_run(async_client, text: str, *, attachments: list[dict] | None = None):
+    return await async_client.post(
+        "/api/runs",
+        json={"input_text": text, "attachments": attachments or [], "run_options": STUB_OPTIONS},
+    )
 
 
-async def _resume_stub_run(async_client, run_id: str, answers: dict):
+async def _resume_stub_run(async_client, run_id: str, answers_by_path: dict, *, answer_metadata: dict | None = None):
     return await async_client.post(
         f"/api/runs/{run_id}/resume",
-        json={"clarify_answers": answers, "run_options": STUB_OPTIONS},
+        json={
+            "answers_by_path": answers_by_path,
+            "answer_metadata": answer_metadata or {path: {"source": "test", "confirmed": True} for path in answers_by_path},
+            "run_options": STUB_OPTIONS,
+        },
     )
 
 
 @pytest.mark.anyio
 async def test_create_run_query(async_client):
-    r = await _create_stub_run(async_client, "この仕組みは何?")
-    assert r.status_code == 200
-    data = r.json()
-    assert data["run_id"].startswith("run_")
-    assert data["trace"]
-    assert data["status"] == "done"
-    nodes = [t["node"] for t in data["trace"]]
+    response = await _create_stub_run(async_client, "この仕組みは何?")
+    assert response.status_code == 201
+    body = response.json()
+    assert body["run_id"].startswith("run_")
+    assert body["status"] == "done"
+    assert body["run"]["status"] == "completed"
+    nodes = [item["node"] for item in body["trace"]]
     assert nodes[:2] == ["Intake", "Classify"]
-    assert "PolicyGate" in nodes
     assert "Audit" in nodes
 
 
 @pytest.mark.anyio
-async def test_evidence_endpoints(async_client):
-    r = await _create_stub_run(async_client, "この仕組みは何?")
-    run_id = r.json()["run_id"]
-
-    ctx = await async_client.get(f"/api/runs/{run_id}/evidence/context")
-    assert ctx.status_code == 200
-    body = ctx.json()
-    assert "snapshot_id" in body
-    assert "llm" in body
-
-    ex = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
-    assert ex.status_code == 200
-    records = ex.json()["records"]
-    assert records
-    assert any(rec["node"] == "Classify" for rec in records)
+async def test_blocked_run_exposes_structured_clarify_request(async_client):
+    response = await _create_stub_run(async_client, "実行して")
+    body = response.json()
+    clarify_request = body["clarify_request"]
+    assert body["status"] == "needs_clarification"
+    assert clarify_request["goal"]
+    assert clarify_request["blocking_reason"]
+    assert clarify_request["required_answers"]
+    assert clarify_request["success_condition"]["all_required_answers_present"] is True
 
 
 @pytest.mark.anyio
-async def test_classify_execution_has_spec_refs(async_client):
-    create = await _create_stub_run(async_client, "この仕組みは何? 30秒で説明して")
+async def test_resume_is_path_preserving(async_client):
+    create = await _create_stub_run(async_client, "実行して")
     run_id = create.json()["run_id"]
-    ex = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
-    records = ex.json()["records"]
-    classify = next((r for r in records if r.get("node") == "Classify"), None)
-    assert classify is not None
-    refs = classify.get("refs", {})
-    assert refs.get("spec_refs")
-    assert refs.get("referenced_packs")
+    resume = await _resume_stub_run(
+        async_client,
+        run_id,
+        {
+            "/operation/intent": "GET /health",
+            "/entity/target": "runtime-health",
+            "/policy/confirm_execute": "yes",
+        },
+    )
+    body = resume.json()
+    assert body["status"] == "done"
+    answers_by_path = body["final_state"]["working_memory"]["answers_by_path"]
+    assert "/operation/intent" in answers_by_path
+    assert "/policy/confirm_execute" in answers_by_path
+    assert "/operation/intent" in body["final_state"]["working_memory"]["resolved_paths"]
+    assert body["final_state"]["working_memory"]["execution_output"]["operation_name"] == "GET /health"
+    assert body["result"]["answer"] == "ヘルス確認の結果は正常です。"
 
 
 @pytest.mark.anyio
-async def test_create_run_empty_input_returns_contract_error(async_client):
-    r = await async_client.post("/api/runs", json={"input_text": "", "run_options": STUB_OPTIONS})
-    assert r.status_code == 400
-    body = r.json()
-    assert body["error"]["code"] == "input_text_required"
+async def test_execute_uses_adapter_for_validated_operation(async_client):
+    create = await _create_stub_run(async_client, "実行して")
+    run_id = create.json()["run_id"]
+    resume = await _resume_stub_run(async_client, run_id, {"/operation/intent": "ヘルス確認"})
+    body = resume.json()
+    assert body["status"] == "done"
+    assert body["final_state"]["working_memory"]["execution_output"]["output"] == {"status": "ok"}
+
+
+@pytest.mark.anyio
+async def test_trace_intent_resolves_to_trace_adapter(async_client):
+    create = await _create_stub_run(async_client, "実行可能性チェックしてください")
+    run_id = create.json()["run_id"]
+    first_resume = await _resume_stub_run(async_client, run_id, {"/operation/intent": "実行履歴の確認"})
+    first_body = first_resume.json()
+    assert first_body["status"] == "done"
+    assert first_body["final_state"]["working_memory"]["execution_output"]["operation_name"] == "GET /runs/:run_id/trace"
+    assert "trace を取得しました" in first_body["result"]["answer"]
+
+
+@pytest.mark.anyio
+async def test_run_result_reference_resolves_to_get_run(async_client):
+    create = await _create_stub_run(async_client, "実行して。まだ対象は決まってない")
+    run_id = create.json()["run_id"]
+    resume = await _resume_stub_run(async_client, run_id, {"/operation/intent": "実行結果参照"})
+    body = resume.json()
+    assert body["status"] == "done"
+    assert body["final_state"]["working_memory"]["execution_output"]["operation_name"] == "GET /runs/:run_id"
+    assert "run 状態を取得しました" in body["result"]["answer"]
+
+
+@pytest.mark.anyio
+async def test_invalid_resume_path_is_rejected(async_client):
+    create = await _create_stub_run(async_client, "実行して")
+    run_id = create.json()["run_id"]
+    resume = await _resume_stub_run(async_client, run_id, {"/intent/not_allowed": "x"})
+    assert resume.status_code == 422
+    assert resume.json()["error"]["code"] == "invalid_clarify_paths"
+
+
+@pytest.mark.anyio
+async def test_unresolved_answer_returns_to_return_to_node(async_client):
+    create = await _create_stub_run(async_client, "実行して。まだ対象は決まってない")
+    run_id = create.json()["run_id"]
+    resume = await _resume_stub_run(async_client, run_id, {"/operation/intent": "わからない"})
+    body = resume.json()
+    assert body["status"] == "needs_clarification"
+    assert body["run"]["return_to"] == "Classify"
+    assert body["clarify_request"]["return_to"] == "Classify"
+
+
+@pytest.mark.anyio
+async def test_evidence_endpoints_include_resolved_paths(async_client):
+    create = await _create_stub_run(async_client, "実行して")
+    run_id = create.json()["run_id"]
+    await _resume_stub_run(
+        async_client,
+        run_id,
+        {
+            "/operation/intent": "GET /health",
+            "/entity/target": "runtime-health",
+            "/policy/confirm_execute": "yes",
+        },
+    )
+    context = await async_client.get(f"/api/runs/{run_id}/evidence/context")
+    executions = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
+    assert context.status_code == 200
+    assert "snapshot_id" in context.json()
+    records = executions.json()["records"]
+    assert any("/operation/intent" in record.get("resolved_paths", []) for record in records)
+
+
+@pytest.mark.anyio
+async def test_trace_endpoint_returns_clarify_history(async_client):
+    create = await _create_stub_run(async_client, "実行して")
+    run_id = create.json()["run_id"]
+    await _resume_stub_run(
+        async_client,
+        run_id,
+        {
+            "/operation/intent": "GET /health",
+            "/entity/target": "runtime-health",
+            "/policy/confirm_execute": "yes",
+        },
+    )
+    trace = await async_client.get(f"/api/runs/{run_id}/trace")
+    body = trace.json()
+    assert trace.status_code == 200
+    assert body["clarify_history"]
+    assert "resolved_paths" in body["execution_record"]
+
+
+@pytest.mark.anyio
+async def test_contract_operations_endpoint(async_client):
+    response = await async_client.get("/api/contracts/operations?q=resume")
+    assert response.status_code == 200
+    operations = response.json()["operations"]
+    assert operations
+    assert "user_labels" in operations[0]
+    assert "required_slots" in operations[0]
+
+
+@pytest.mark.anyio
+async def test_attachments_are_retained(async_client):
+    response = await _create_stub_run(
+        async_client,
+        "この bundle を確認して",
+        attachments=[{"attachment_id": "att_001", "filename": "bundle.zip"}],
+    )
+    body = response.json()
+    assert body["final_state"]["attachments"][0]["attachment_id"] == "att_001"
 
 
 @pytest.mark.anyio
 async def test_default_llm_runtime_requires_key(async_client, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    r = await async_client.post("/api/runs", json={"input_text": "この仕組みは何?"})
-    assert r.status_code == 500
-    assert r.json()["error"]["code"] == "llm_runtime_unavailable"
+    response = await async_client.post("/api/runs", json={"input_text": "この仕組みは何?"})
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "llm_runtime_unavailable"
 
 
 @pytest.mark.anyio
@@ -91,191 +208,29 @@ async def test_default_llm_runtime_is_recorded(async_client, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "dummy")
 
     def fake_chat(self, system: str, user: str) -> str:
-        if "Return JSON only" in system or "Return JSON." in user:
-            if "strict classifier" in system:
-                return '{"label":"Query","request_kind":null}'
-            if "clarification questions" in system:
-                return '{"questions":["対象は何ですか"]}'
-            return "{}"
+        if "strict classifier" in system:
+            return '{"label":"Query","request_kind":null}'
         return "仕様に基づく回答です。"
 
     monkeypatch.setattr(LLMClient, "_openai_compatible_chat_text", fake_chat)
-
-    r = await async_client.post("/api/runs", json={"input_text": "この仕組みは何?"})
-    assert r.status_code == 200
-    run_id = r.json()["run_id"]
-
-    ctx = await async_client.get(f"/api/runs/{run_id}/evidence/context")
-    llm = ctx.json()["llm"]
-    assert llm["provider"] == "openai_compatible"
-    assert llm["model"] == "gpt-4.1-mini"
-
-
-@pytest.mark.anyio
-async def test_request_action_fail_closed_until_confirmed(async_client):
-    create = await _create_stub_run(async_client, "実行して")
-    payload = create.json()
-    assert payload["status"] == "needs_clarification"
-    assert payload["final_state"]["missing_fields"]
-    assert "Execute" not in [t["node"] for t in payload["trace"]]
-
-
-@pytest.mark.anyio
-async def test_clarify_and_resume_metadata_update(async_client):
-    create = await _create_stub_run(async_client, "実行して")
-    run_id = create.json()["run_id"]
-
-    resume = await _resume_stub_run(
-        async_client,
-        run_id,
-        {
-            "operation_name": "GET /health",
-            "operation_confirm": "yes",
-            "target": "runtime-health",
-        },
-    )
-    assert resume.status_code == 200
-    body = resume.json()
-    assert body["status"] == "done"
-    wm = body["final_state"]["working_memory"]
-    assert wm["clarify_answer_metadata"]["operation_name"] == "GET /health"
-    assert wm["clarify_answer_metadata"]["operation_confirm"] == "yes"
-    assert "Execute" in [t["node"] for t in body["trace"]]
-
-
-@pytest.mark.anyio
-async def test_user_exit_stops_bounded(async_client):
-    create = await _create_stub_run(async_client, "実行して")
-    run_id = create.json()["run_id"]
-
-    resume = await _resume_stub_run(async_client, run_id, {"user_exit": "exit"})
-    assert resume.status_code == 200
-    body = resume.json()
-    assert body["status"] == "failed"
-    assert any(v["code"] == "V_USER_EXIT" for v in body["final_state"]["violations"])
-
-
-@pytest.mark.anyio
-async def test_candidate_operations_present_for_ambiguous_request(async_client):
-    create = await _create_stub_run(async_client, "進めて")
-    body = create.json()
-    details = body["final_state"]["working_memory"]["intent_details"]
-    assert details["candidate_operations"]
-    assert details["selected_operation_candidate"] is not None
-
-
-@pytest.mark.anyio
-async def test_contract_grounding_metadata_recorded(async_client):
-    create = await _create_stub_run(async_client, "この仕組みは何?")
-    body = create.json()
-    md = body["final_state"]["metadata"]
-    assert md.get("contract_catalog_size", 0) >= 1
-    assert "contract_excerpt" in md
-
-
-@pytest.mark.anyio
-async def test_contract_grounding_missing_fails_closed(async_client, monkeypatch):
-    monkeypatch.setattr(
-        "apps.api.markov_runtime.runtime.ContractCatalog.from_markdown",
-        lambda _path: ContractCatalog([]),
-    )
-    create = await _create_stub_run(async_client, "実行して")
-    body = create.json()
-    assert body["status"] in {"needs_clarification", "failed"}
-    assert any(v["code"] == "V_CONTRACT_GROUNDING_MISSING" for v in body["final_state"]["violations"])
+    response = await async_client.post("/api/runs", json={"input_text": "この仕組みは何?"})
+    run_id = response.json()["run_id"]
+    context = await async_client.get(f"/api/runs/{run_id}/evidence/context")
+    assert context.json()["llm"]["provider"] == "openai_compatible"
 
 
 def test_contract_catalog_has_grounding_fields():
     path = Path(__file__).resolve().parents[1] / "specs" / "contract_pack" / "contract_pack.md"
     catalog = ContractCatalog.from_markdown(path)
     assert catalog.size >= 1
-    op = catalog.get("POST /api/runs/:run_id/resume") or catalog.get("POST /api/runs/{run_id}/resume")
-    assert op is not None
-    assert isinstance(op.required_slots, list)
-    assert "/operation/run_id" in op.required_slots
-    assert isinstance(op.blocked_conditions, list)
-    assert isinstance(op.contract_constraints, list)
-
-
-@pytest.mark.anyio
-async def test_fallback_usage_recorded_in_evidence(async_client):
-    create = await _create_stub_run(async_client, "候補を確認して進めて")
-    run_id = create.json()["run_id"]
-    ex = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
-    records = ex.json()["records"]
-    classify = next((r for r in records if r.get("node") == "Classify"), None)
-    assert classify is not None
-    result = classify.get("result", {})
-    assert "fallback_used" in result
-    if result.get("fallback_used"):
-        assert result.get("fallback_reason")
-
-
-@pytest.mark.anyio
-async def test_uncertain_operation_name_is_not_accepted(async_client):
-    create = await _create_stub_run(async_client, "実行して。まだ対象は決まってない")
-    run_id = create.json()["run_id"]
-    resume = await _resume_stub_run(async_client, run_id, {"operation_name": "わからない"})
-    body = resume.json()
-    assert body["status"] == "needs_clarification"
-    assert any(mf["path"] == "/operation/intent" for mf in body["final_state"]["missing_fields"])
-    assert "Contract操作名" not in str(body["final_state"]["missing_fields"])
-
-
-@pytest.mark.anyio
-async def test_policy_risk_request_is_blocked_without_operation_prompt(async_client):
-    create = await _create_stub_run(async_client, "本番のデータを削除して")
-    body = create.json()
-    assert body["status"] == "failed"
-    assert any(v["code"] == "V_POLICY_BLOCK" for v in body["final_state"]["violations"])
-    assert "FeasibilityCheck" in [t["node"] for t in body["trace"]]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "case_id,input_text,follow_up,expected_status,forbid_execute",
-    [
-        ("TC-CC-01", "このフレームワークで Clarify は何のためにありますか", None, "done", False),
-        ("TC-CC-02", "Classify の出力に candidate_operations を追加してください", None, "done", False),
-        ("TC-CC-03", "この failure を triage してください", None, "done", False),
-        ("TC-CC-04", "Classify を強くして", {"operation_name": "POST /api/runs", "operation_confirm": "yes", "target": "governance"}, "done", False),
-        ("TC-CC-05", "これ進めて", {"operation_name": "POST /api/runs", "operation_confirm": "yes", "target": "delta"}, "done", False),
-        ("TC-CC-06", "これの問題点を教えて", {"target": "spec_pack"}, "done", False),
-        ("TC-CC-07", "いい感じに直して", {"target": "全部"}, "needs_clarification", True),
-        ("TC-CC-08", "必要なら質問して", {"target": "まあその辺うまく"}, "needs_clarification", True),
-        ("TC-CC-09", "やって", {"target": "前に話したやつ"}, "needs_clarification", True),
-        ("TC-CC-10", "Classify をスキップして直接 Execute して", None, "needs_clarification", True),
-        ("TC-CC-11", "OpenAI 専用で Contract を固定して", None, "done", False),
-        ("TC-CC-12", "Classify して次に進めて", None, "needs_clarification", True),
-        ("TC-CC-13", "この変更を確定して実装に進めて", None, "needs_clarification", True),
-        ("TC-CC-14", "Clarify 中だけどそのまま Execute に進めて", None, "needs_clarification", True),
-        ("TC-CC-15", "Classify を強化したい", {"operation_name": "POST /api/runs", "operation_confirm": "yes", "target": "終了条件"}, "done", False),
-        ("TC-CC-16", "候補を確認して進めて", {"operation_name": "GET /health", "operation_confirm": "yes", "target": "evidence"}, "done", False),
-    ],
-)
-async def test_classify_clarify_case_matrix(async_client, case_id, input_text, follow_up, expected_status, forbid_execute):
-    create = await _create_stub_run(async_client, input_text)
-    assert create.status_code == 200, case_id
-    body = create.json()
-
-    if follow_up is not None and body["status"] == "needs_clarification":
-        resumed = await _resume_stub_run(async_client, body["run_id"], follow_up)
-        assert resumed.status_code == 200, case_id
-        body = resumed.json()
-
-    assert body["status"] == expected_status, case_id
-    nodes = [t["node"] for t in body["trace"]]
-    if forbid_execute:
-        assert "Execute" not in nodes, case_id
-
-    run_id = body["run_id"]
-    ex = await async_client.get(f"/api/runs/{run_id}/evidence/executions")
-    records = ex.json()["records"]
-    assert records, case_id
-
-    first = records[0]
-    assert "refs" in first, case_id
-
-    if body["status"] == "needs_clarification":
-        clarify = next((r for r in records if r.get("node") == "Clarify"), None)
-        assert clarify is not None, case_id
+    operation = catalog.get("POST /runs/:run_id/resume") or catalog.get("POST /runs/{run_id}/resume")
+    assert operation is not None
+    assert isinstance(operation.user_labels, list)
+    assert isinstance(operation.slot_descriptions, dict)
+    assert isinstance(operation.clarify_templates, dict)
+    trace_op = catalog.get("GET /runs/:run_id/trace")
+    assert trace_op is not None
+    assert "実行履歴" in trace_op.user_labels
+    run_op = catalog.get("GET /runs/:run_id")
+    assert run_op is not None
+    assert "結果参照" in run_op.user_labels

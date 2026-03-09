@@ -210,14 +210,15 @@ class LLMClient:
         payload = self._openai_compatible_chat_json(
             system=(
                 "You infer the most likely contract operation from user action request text. "
-                "Use only operations that exist in provided contract. "
+                "Use only operations that exist in provided operation catalog context. "
+                "The user input is natural language; map it to the closest operation id if grounded. "
                 "Return JSON only: "
                 "{\"operation\": string|null, \"confidence\": number, \"reason\": string}. "
                 "confidence is 0.0 to 1.0. If uncertain, operation=null and confidence<=0.5."
             ),
             user=(
                 f"Input text: {input_text}\n"
-                f"Contract excerpt:\n{contract_context[:3500]}\n"
+                f"Operation catalog context:\n{contract_context[:3500]}\n"
                 "Return JSON only."
             ),
         )
@@ -344,21 +345,15 @@ class LLMClient:
         if "health" in t or "ヘルス" in t or "稼働" in t:
             return {"operation": "GET /health", "confidence": 0.95, "reason": "health_keyword"}
         if "resume" in t or "再開" in t:
-            return {"operation": "POST /api/runs/:run_id/resume", "confidence": 0.9, "reason": "resume_keyword"}
-        if "evidence" in t and "context" in t:
-            return {
-                "operation": "GET /api/runs/:run_id/evidence/context",
-                "confidence": 0.9,
-                "reason": "evidence_context_keyword",
-            }
-        if "evidence" in t and ("execution" in t or "records" in t):
-            return {
-                "operation": "GET /api/runs/:run_id/evidence/executions",
-                "confidence": 0.9,
-                "reason": "evidence_execution_keyword",
-            }
+            return {"operation": "POST /runs/:run_id/resume", "confidence": 0.9, "reason": "resume_keyword"}
+        if "context" in t or "コンテキスト" in t:
+            return {"operation": "GET /runs/:run_id/trace", "confidence": 0.75, "reason": "context_trace_keyword"}
+        if "trace" in t or "履歴" in t or "トレース" in t:
+            return {"operation": "GET /runs/:run_id/trace", "confidence": 0.93, "reason": "trace_keyword"}
+        if "結果" in t or "状態" in t:
+            return {"operation": "GET /runs/:run_id", "confidence": 0.9, "reason": "run_result_keyword"}
         if "run" in t and ("作成" in t or "実行" in t or "開始" in t):
-            return {"operation": "POST /api/runs", "confidence": 0.8, "reason": "run_create_keyword"}
+            return {"operation": "POST /runs", "confidence": 0.8, "reason": "run_create_keyword"}
         return {"operation": None, "confidence": 0.2, "reason": "no_strong_signal"}
 
     def _stub_policy_gate_check(self, *, input_text: str, policy_context: str, request_kind: str = "") -> dict[str, Any]:

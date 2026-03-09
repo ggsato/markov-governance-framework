@@ -8,7 +8,8 @@ from typing import Any, Literal, Optional
 from .llm import LLMClient, LLMConfig, LLMRateLimitError, LLMTransientError
 from .contract_catalog import ContractCatalog
 from .evidence_store import EvidenceStore, _now_iso
-from .models import MissingField, NodeState, Violation
+from .executor import OperationExecutionError, OperationExecutor
+from .models import ClarifyRequest, ClarifyResult, MissingField, NodeState, RequiredAnswer, Violation
 
 
 NodeType = Literal[
@@ -41,6 +42,15 @@ FAIL_CODES = {
     "V_USER_EXIT",
 }
 
+PATH_TO_WORKING_MEMORY_KEY = {
+    "/intent/request_kind": "request_kind",
+    "/operation/intent": "operation_intent",
+    "/operation/name": "operation_name",
+    "/entity/target": "target",
+    "/operation/run_id": "run_id",
+    "/policy/confirm_execute": "operation_confirm",
+}
+
 
 def _has(state: NodeState, code: str) -> bool:
     return any(v.code == code for v in state.violations)
@@ -49,6 +59,134 @@ def _has(state: NodeState, code: str) -> bool:
 def _drop(state: NodeState, *codes: str) -> None:
     drops = set(codes)
     state.violations = [v for v in state.violations if v.code not in drops]
+
+
+def _message_for(code: str, default: str) -> str:
+    return default
+
+
+def _add_violation(
+    state: NodeState,
+    *,
+    code: str,
+    source_node: str,
+    severity: int = 2,
+    details: dict[str, Any] | None = None,
+    message: str = "",
+    blocking: bool = True,
+) -> None:
+    state.violations.append(
+        Violation(
+            code=code,
+            message=message or _message_for(code, code),
+            severity=severity,
+            source_node=source_node,
+            blocking=blocking,
+            details=details or {},
+        )
+    )
+
+
+def _required_answer(
+    *,
+    key: str,
+    path: str,
+    question: str,
+    reason: str,
+    expected_type: str = "string",
+    required: bool = True,
+    enum_values: list[str] | None = None,
+) -> RequiredAnswer:
+    return RequiredAnswer(
+        key=key,
+        path=path,
+        question=question,
+        reason=reason,
+        expected_type=expected_type,
+        required=required,
+        enum_values=enum_values or [],
+    )
+
+
+def _set_clarify_request(
+    state: NodeState,
+    *,
+    source_node: str,
+    return_to: str,
+    mode: str,
+    goal: str,
+    blocking_reason: str,
+    current_hypothesis: dict[str, Any],
+    required_answers: list[RequiredAnswer],
+    success_condition: dict[str, Any] | None = None,
+    candidate_answers: list[dict[str, Any]] | None = None,
+) -> None:
+    request = ClarifyRequest(
+        source_node=source_node,
+        return_to=return_to,
+        mode=mode,
+        goal=goal,
+        blocking_reason=blocking_reason,
+        current_hypothesis=current_hypothesis,
+        required_answers=required_answers,
+        success_condition=success_condition or {"all_required_answers_present": True},
+        candidate_answers=candidate_answers or [],
+    )
+    state.return_to = return_to
+    state.working_memory["clarify_request"] = asdict(request)
+    state.working_memory["clarify_mode"] = mode
+    state.working_memory["clarify_goal"] = goal
+    state.working_memory["clarify_priority_queue"] = [answer.path for answer in required_answers]
+    state.missing_fields = [
+        MissingField(
+            path=answer.path,
+            prompt=answer.question,
+            type=answer.expected_type,
+            required=answer.required,
+            enum=answer.enum_values or None,
+        )
+        for answer in required_answers
+    ]
+
+
+def _clear_clarify_request(state: NodeState) -> None:
+    state.working_memory.pop("clarify_request", None)
+    state.missing_fields = []
+    if not state.working_memory.get("answers_by_path"):
+        state.return_to = None
+
+
+def _get_answers_by_path(state: NodeState) -> dict[str, Any]:
+    answers = state.working_memory.get("answers_by_path")
+    if isinstance(answers, dict):
+        return answers
+    return {}
+
+
+def _get_answer(state: NodeState, path: str) -> Any:
+    answers = _get_answers_by_path(state)
+    if path in answers:
+        return answers[path]
+    key = PATH_TO_WORKING_MEMORY_KEY.get(path)
+    if key:
+        return state.working_memory.get(key)
+    return None
+
+
+def _apply_answer_aliases(state: NodeState) -> None:
+    answers = _get_answers_by_path(state)
+    for path, value in answers.items():
+        key = PATH_TO_WORKING_MEMORY_KEY.get(path)
+        if key:
+            state.working_memory[key] = value
+    request_kind = answers.get("/intent/request_kind")
+    if request_kind in {"action", "info"}:
+        state.metadata["request_kind"] = request_kind
+        details = state.working_memory.get("intent_details")
+        if not isinstance(details, dict):
+            details = {}
+            state.working_memory["intent_details"] = details
+        details["request_kind"] = request_kind
 
 
 def _parse_confirm(value: Any) -> Optional[bool]:
@@ -153,15 +291,15 @@ def _extract_candidate_operations(text: str) -> tuple[list[str], Optional[str], 
     if any(k in t for k in ["health", "ヘルス", "稼働"]):
         candidates.append("GET /health")
     if any(k in t for k in ["resume", "再開", "続行"]):
-        candidates.append("POST /api/runs/:run_id/resume")
+        candidates.append("POST /runs/:run_id/resume")
     if any(k in t for k in ["context", "snapshot", "証跡"]):
-        candidates.append("GET /api/runs/:run_id/evidence/context")
+        candidates.append("GET /runs/:run_id/trace")
     if "execution" in t or "records" in t or "履歴" in t:
-        candidates.append("GET /api/runs/:run_id/evidence/executions")
+        candidates.append("GET /runs/:run_id/trace")
     if "run" in t and any(k in t for k in ["作成", "開始", "実行"]):
-        candidates.append("POST /api/runs")
+        candidates.append("POST /runs")
     if not candidates and any(k in t for k in ["実行", "やって", "進めて", "確認"]):
-        candidates = ["POST /api/runs", "GET /health"]
+        candidates = ["POST /runs", "GET /health"]
     # de-duplicate while keeping order
     uniq: list[str] = []
     seen = set()
@@ -243,6 +381,9 @@ def _append_execution_record(
             "working_memory": state.working_memory,
             "return_to": state.return_to,
         },
+        "clarify_request": state.working_memory.get("clarify_request"),
+        "resolved_paths": state.working_memory.get("resolved_paths", []),
+        "attachments": [asdict(attachment) for attachment in state.attachments],
         "violation_vector": [asdict(v) for v in state.violations],
         "plan": plan,
         "refs": refs,
@@ -266,7 +407,14 @@ class IntakeNode(BaseNode):
         state.counters["node_visits"] += 1
         state.input_text = (state.input_text or "").strip()
         if not state.input_text:
-            state.violations.append(Violation(code="V_UNRECOVERABLE", severity=3, details={"reason": "empty_input"}))
+            _add_violation(
+                state,
+                code="V_UNRECOVERABLE",
+                source_node="Intake",
+                severity=3,
+                details={"reason": "empty_input"},
+                message="Input text is empty.",
+            )
         return state
 
 
@@ -282,18 +430,28 @@ class ClassifyNode(BaseNode):
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         _drop(state, "V_TASK_UNCLASSIFIED", "V_AMBIGUOUS_OPERATION", "V_CLASSIFICATION_UNCERTAIN", "V_CONTRACT_GROUNDING_MISSING")
+        _apply_answer_aliases(state)
+        _clear_clarify_request(state)
 
         try:
             details = self.llm.classify_intent_details(state.input_text)
         except Exception as e:
-            state.violations.append(
-                Violation(code="V_LLM_RUNTIME_UNAVAILABLE", severity=3, details={"reason": str(e), "node": "Classify"})
+            _add_violation(
+                state,
+                code="V_LLM_RUNTIME_UNAVAILABLE",
+                source_node="Classify",
+                severity=3,
+                details={"reason": str(e), "node": "Classify"},
+                message="Classify could not reach the LLM runtime.",
             )
             details = {"label": "Query", "request_kind": None}
 
         intent_type = details.get("label") if details.get("label") in {"Query", "Request", "Incident", "Command"} else "Query"
         request_kind = details.get("request_kind") if details.get("request_kind") in {"action", "info"} else None
-        if request_kind is None and state.metadata.get("request_kind") in {"action", "info"}:
+        resume_request_kind = _get_answer(state, "/intent/request_kind")
+        if resume_request_kind in {"action", "info"}:
+            request_kind = str(resume_request_kind)
+        elif request_kind is None and state.metadata.get("request_kind") in {"action", "info"}:
             request_kind = str(state.metadata["request_kind"])
         # Keep state consistency: action request_kind must be treated as Request intent.
         if request_kind == "action" and intent_type != "Request":
@@ -306,8 +464,9 @@ class ClassifyNode(BaseNode):
         spec_refs = _build_spec_refs(self.project_root, referenced_packs, state.input_text)
         contract_excerpt = str(state.metadata.get("contract_excerpt") or "")
         has_catalog = self.catalog.has_operations
+        resolution_context = self.catalog.resolution_context() if has_catalog else contract_excerpt
         catalog_candidates = self.catalog.search(state.input_text) if has_catalog else []
-        llm_inferred = self.llm.infer_operation_candidate(input_text=state.input_text, contract_context=contract_excerpt)
+        llm_inferred = self.llm.infer_operation_candidate(input_text=state.input_text, contract_context=resolution_context)
         inferred_op = llm_inferred.get("operation") if isinstance(llm_inferred.get("operation"), str) else None
         inferred_conf = float(llm_inferred.get("confidence", 0.0) or 0.0)
         fallback_used = False
@@ -332,15 +491,17 @@ class ClassifyNode(BaseNode):
 
         selected = inferred_op if inferred_op and inferred_op in candidate_operations else (candidate_operations[0] if candidate_operations else None)
         confidence = inferred_conf if inferred_op else (0.74 if candidate_operations else 0.0)
-        clarified_op = str(state.working_memory.get("operation_name") or "").strip()
+        clarified_op = str(_get_answer(state, "/operation/intent") or _get_answer(state, "/operation/name") or "").strip()
         clarified_unresolved = False
         if clarified_op:
-            resolved = self.catalog.resolve_operation(clarified_op, preferred=candidate_operations) if has_catalog else None
+            clarified_inferred = self.llm.infer_operation_candidate(input_text=clarified_op, contract_context=resolution_context)
+            clarified_candidate = clarified_inferred.get("operation") if isinstance(clarified_inferred.get("operation"), str) else None
+            resolved = clarified_candidate if clarified_candidate and self.catalog.contains(clarified_candidate) else (self.catalog.resolve_operation(clarified_op) if has_catalog else None)
             if resolved:
                 if resolved not in candidate_operations:
                     candidate_operations.insert(0, resolved)
                 selected = resolved
-                confidence = 1.0
+                confidence = max(float(clarified_inferred.get("confidence", 1.0) or 1.0), 0.9)
             else:
                 clarified_unresolved = True
                 fallback_used = True
@@ -367,53 +528,104 @@ class ClassifyNode(BaseNode):
         # Instead, raise uncertainty and route to Clarify when action-like wording conflicts.
         if bool(hints.get("action_like")) and request_kind != "action":
             uncertain_fields.append({"path": "/intent/request_kind", "reason": "classification_conflict"})
-            state.missing_fields = [
-                MissingField(
-                    path="/intent/request_kind",
-                    prompt="この入力は実行依頼ですか？説明・相談ですか？（action/info）",
-                    type="string",
-                    required=True,
-                )
-            ]
-            state.return_to = "Classify"
-            state.violations.append(
-                Violation(
-                    code="V_CLASSIFICATION_UNCERTAIN",
-                    severity=2,
-                    details={
-                        "llm_intent_type": intent_type,
-                        "llm_request_kind": request_kind,
-                        "hint_signals": hints.get("signals", []),
-                    },
-                )
+            _set_clarify_request(
+                state,
+                source_node="Classify",
+                return_to="Classify",
+                mode="classification",
+                goal="Determine whether the request should stay informational or proceed as an action request.",
+                blocking_reason="classification_conflict",
+                current_hypothesis={
+                    "intent_type": intent_type,
+                    "request_kind": request_kind,
+                    "candidate_operations": candidate_operations,
+                },
+                required_answers=[
+                    _required_answer(
+                        key="request_kind",
+                        path="/intent/request_kind",
+                        question="これは実行依頼ですか、それとも説明・相談ですか？（action / info）",
+                        reason="Classify が次の許可遷移を決めるために request_kind を固定する必要があります。",
+                        enum_values=["action", "info"],
+                    )
+                ],
+                candidate_answers=[{"label": "action", "confidence": 0.7}, {"label": "info", "confidence": 0.3}],
+            )
+            _add_violation(
+                state,
+                code="V_CLASSIFICATION_UNCERTAIN",
+                source_node="Classify",
+                severity=2,
+                details={
+                    "llm_intent_type": intent_type,
+                    "llm_request_kind": request_kind,
+                    "hint_signals": hints.get("signals", []),
+                },
+                message="Classification is still ambiguous and requires clarification.",
             )
 
         if intent_type == "Request" and request_kind == "action":
             contract_grounding_ok = has_catalog
             if not contract_grounding_ok:
                 uncertain_fields.append({"path": "/contract/grounding", "reason": "contract_grounding_missing"})
-                state.violations.append(Violation(code="V_CONTRACT_GROUNDING_MISSING", severity=3, details={"catalog_size": self.catalog.size}))
-                state.missing_fields = [
-                    MissingField(
-                        path="/contract/grounding",
-                        prompt="ContractCatalog が利用できません。contract_pack から catalog を構築して再実行してください。",
-                        type="string",
-                        required=True,
-                    )
-                ]
-                state.return_to = "Classify"
+                _set_clarify_request(
+                    state,
+                    source_node="Classify",
+                    return_to="Classify",
+                    mode="disambiguation",
+                    goal="Restore contract grounding before allowing action execution.",
+                    blocking_reason="contract_grounding_missing",
+                    current_hypothesis={"candidate_operations": candidate_operations, "catalog_size": self.catalog.size},
+                    required_answers=[
+                        _required_answer(
+                            key="contract_grounding",
+                            path="/contract/grounding",
+                            question="Contract grounding が不足しています。contract_pack を確認して再実行してください。",
+                            reason="Action request は ContractCatalog または excerpt に grounded されない限り進められません。",
+                        )
+                    ],
+                )
+                _add_violation(
+                    state,
+                    code="V_CONTRACT_GROUNDING_MISSING",
+                    source_node="Classify",
+                    severity=3,
+                    details={"catalog_size": self.catalog.size},
+                    message="Contract grounding is missing for this action request.",
+                )
             if clarified_unresolved or not selected or confidence < 0.75:
                 uncertain_fields.append({"path": "/operation/name", "reason": "candidate_not_confirmed"})
-                state.missing_fields = [
-                    MissingField(
-                        path="/operation/intent",
-                        prompt="どの操作をしたいですか？例: ヘルス確認 / 実行結果参照 / 実行再開",
-                        type="string",
-                        required=True,
-                    )
-                ]
-                state.return_to = "Classify"
-                state.violations.append(Violation(code="V_AMBIGUOUS_OPERATION", severity=3, details={"confidence": confidence}))
+                _set_clarify_request(
+                    state,
+                    source_node="Classify",
+                    return_to="Classify",
+                    mode="disambiguation",
+                    goal="Fix the intended contract-grounded operation before feasibility evaluation.",
+                    blocking_reason="candidate_not_confirmed",
+                    current_hypothesis={
+                        "intent_type": intent_type,
+                        "request_kind": request_kind,
+                        "selected_operation_candidate": selected,
+                        "candidate_operations": candidate_operations,
+                    },
+                    required_answers=[
+                        _required_answer(
+                            key="operation_intent",
+                            path="/operation/intent",
+                            question="どの操作をしたいですか？例: ヘルス確認 / 実行結果参照 / 実行再開",
+                            reason="Classify が grounded operation を1つに絞れないためです。",
+                        )
+                    ],
+                    candidate_answers=[{"label": op, "confidence": 0.5} for op in candidate_operations[:4]],
+                )
+                _add_violation(
+                    state,
+                    code="V_AMBIGUOUS_OPERATION",
+                    source_node="Classify",
+                    severity=3,
+                    details={"confidence": confidence},
+                    message="Operation candidate is not confident enough to proceed.",
+                )
 
         state.working_memory["intent_details"] = {
             "request_kind": request_kind,
@@ -485,8 +697,8 @@ class FeasibilityCheckNode(BaseNode):
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         _drop(state, "V_MISSING_FIELDS", "V_CONTRACT_GROUNDING_MISSING")
-        state.missing_fields = []
-        state.return_to = None
+        _apply_answer_aliases(state)
+        _clear_clarify_request(state)
 
         details = state.working_memory.get("intent_details", {}) if isinstance(state.working_memory.get("intent_details"), dict) else {}
         request_kind = details.get("request_kind")
@@ -495,21 +707,30 @@ class FeasibilityCheckNode(BaseNode):
             contract_context = str(state.metadata.get("contract_excerpt") or "")
             contract_grounding_ok = self.catalog.has_operations
             if not contract_grounding_ok:
-                state.return_to = "FeasibilityCheck"
-                state.missing_fields = [
-                    MissingField(
-                        path="/contract/grounding",
-                        prompt="ContractCatalog が利用できません。contract_pack から catalog を構築して再実行してください。",
-                        type="string",
-                        required=True,
-                    )
-                ]
-                state.violations.append(
-                    Violation(
-                        code="V_CONTRACT_GROUNDING_MISSING",
-                        severity=3,
-                        details={"catalog_size": self.catalog.size, "has_contract_excerpt": bool(contract_context.strip())},
-                    )
+                _set_clarify_request(
+                    state,
+                    source_node="FeasibilityCheck",
+                    return_to="FeasibilityCheck",
+                    mode="slot_filling",
+                    goal="Restore contract grounding before feasibility checks can continue.",
+                    blocking_reason="contract_grounding_missing",
+                    current_hypothesis={"catalog_size": self.catalog.size},
+                    required_answers=[
+                        _required_answer(
+                            key="contract_grounding",
+                            path="/contract/grounding",
+                            question="Contract grounding が不足しています。catalog を再構築して再試行してください。",
+                            reason="required slots と blocked conditions を参照できません。",
+                        )
+                    ],
+                )
+                _add_violation(
+                    state,
+                    code="V_CONTRACT_GROUNDING_MISSING",
+                    source_node="FeasibilityCheck",
+                    severity=3,
+                    details={"catalog_size": self.catalog.size, "has_contract_excerpt": bool(contract_context.strip())},
+                    message="Feasibility check requires contract grounding.",
                 )
                 _append_execution_record(
                     state=state,
@@ -529,12 +750,12 @@ class FeasibilityCheckNode(BaseNode):
             selected = details.get("selected_operation_candidate")
             confidence = float(details.get("candidate_confidence", 0.0) or 0.0)
             chosen_name = str(
-                state.working_memory.get("operation_name")
-                or state.working_memory.get("operation_intent")
+                _get_answer(state, "/operation/name")
+                or _get_answer(state, "/operation/intent")
                 or state.working_memory.get("intent")
                 or ""
             ).strip()
-            target = str(state.working_memory.get("target") or "").strip()
+            target = str(_get_answer(state, "/entity/target") or "").strip()
             candidate_ops = details.get("candidate_operations", [])
             if not isinstance(candidate_ops, list):
                 candidate_ops = []
@@ -547,25 +768,40 @@ class FeasibilityCheckNode(BaseNode):
                 confidence = float(details["candidate_confidence"])
 
             if chosen_name and self.catalog.has_operations:
-                resolved = self.catalog.resolve_operation(chosen_name, preferred=details.get("candidate_operations", []))
+                chosen_inferred = self.llm.infer_operation_candidate(input_text=chosen_name, contract_context=self.catalog.resolution_context())
+                inferred_operation = chosen_inferred.get("operation") if isinstance(chosen_inferred.get("operation"), str) else None
+                resolved = inferred_operation if inferred_operation and self.catalog.contains(inferred_operation) else self.catalog.resolve_operation(chosen_name)
                 if resolved:
                     selected = resolved
                     details["selected_operation_candidate"] = resolved
-                    details["candidate_confidence"] = 1.0
+                    details["candidate_confidence"] = max(float(chosen_inferred.get("confidence", 1.0) or 1.0), 0.9)
                     details["candidate_operations"] = list(dict.fromkeys([resolved, *details.get("candidate_operations", [])]))
-                    confidence = 1.0
+                    confidence = float(details["candidate_confidence"])
                 else:
-                    state.missing_fields = [
-                        MissingField(
-                            path="/operation/intent",
-                            prompt="操作内容を別の言い方で教えてください（例: ヘルス確認、実行履歴を表示）",
-                            type="string",
-                            required=True,
-                        )
-                    ]
-                    state.return_to = "FeasibilityCheck"
-                    state.violations.append(
-                        Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "operation_not_grounded"})
+                    _set_clarify_request(
+                        state,
+                        source_node="FeasibilityCheck",
+                        return_to="FeasibilityCheck",
+                        mode="slot_filling",
+                        goal="Collect an operation name that can be grounded to the contract catalog.",
+                        blocking_reason="operation_not_grounded",
+                        current_hypothesis={"candidate_operations": candidate_ops, "raw_answer": chosen_name},
+                        required_answers=[
+                            _required_answer(
+                                key="operation_intent",
+                                path="/operation/intent",
+                                question="操作内容を別の言い方で教えてください（例: ヘルス確認、実行履歴を表示）",
+                                reason="現在の回答は ContractCatalog に grounded できません。",
+                            )
+                        ],
+                    )
+                    _add_violation(
+                        state,
+                        code="V_MISSING_FIELDS",
+                        source_node="FeasibilityCheck",
+                        severity=2,
+                        details={"count": 1, "reason": "operation_not_grounded"},
+                        message="Required operation clarification is still missing.",
                     )
                     _append_execution_record(
                         state=state,
@@ -583,14 +819,23 @@ class FeasibilityCheckNode(BaseNode):
                     return state
 
             if not selected or not self.catalog.contains(str(selected)) or confidence < 0.75:
-                state.missing_fields = [
-                    MissingField(
-                        path="/operation/intent",
-                        prompt="実行したい操作を自然文で教えてください（例: ヘルス確認、実行履歴の確認）",
-                        type="string",
-                        required=True,
-                    )
-                ]
+                _set_clarify_request(
+                    state,
+                    source_node="FeasibilityCheck",
+                    return_to="FeasibilityCheck",
+                    mode="slot_filling",
+                    goal="Lock one executable operation before policy and execution.",
+                    blocking_reason="missing_required_slot",
+                    current_hypothesis={"candidate_operations": candidate_ops, "selected_operation_candidate": selected},
+                    required_answers=[
+                        _required_answer(
+                            key="operation_intent",
+                            path="/operation/intent",
+                            question="実行したい操作を自然文で教えてください（例: ヘルス確認、実行履歴の確認）",
+                            reason="候補操作がまだ確定していません。",
+                        )
+                    ],
+                )
             else:
                 op = self.catalog.get(str(selected))
                 required_slots = op.required_slots if op else []
@@ -603,17 +848,30 @@ class FeasibilityCheckNode(BaseNode):
                         len(alias) >= 4 and alias in lowered for alias in op.aliases
                     )
                     if not explicit_grounding:
-                        state.missing_fields = [
-                            MissingField(
-                                path="/operation/intent",
-                                prompt="どの操作を実行したいかを具体的に教えてください（例: ヘルス確認、実行履歴の確認）",
-                                type="string",
-                                required=True,
-                            )
-                        ]
-                        state.return_to = "FeasibilityCheck"
-                        state.violations.append(
-                            Violation(code="V_MISSING_FIELDS", severity=2, details={"count": 1, "reason": "operation_intent_required"})
+                        _set_clarify_request(
+                            state,
+                            source_node="FeasibilityCheck",
+                            return_to="FeasibilityCheck",
+                            mode="slot_filling",
+                            goal="Collect explicit user confirmation of the intended operation.",
+                            blocking_reason="missing_required_slot",
+                            current_hypothesis={"selected_operation_candidate": selected},
+                            required_answers=[
+                                _required_answer(
+                                    key="operation_intent",
+                                    path="/operation/intent",
+                                    question="どの操作を実行したいかを具体的に教えてください（例: ヘルス確認、実行履歴の確認）",
+                                    reason="opaque inference のみでは execute に進めません。",
+                                )
+                            ],
+                        )
+                        _add_violation(
+                            state,
+                            code="V_MISSING_FIELDS",
+                            source_node="FeasibilityCheck",
+                            severity=2,
+                            details={"count": 1, "reason": "operation_intent_required"},
+                            message="Explicit operation intent is required before execution.",
                         )
                         _append_execution_record(
                             state=state,
@@ -632,31 +890,51 @@ class FeasibilityCheckNode(BaseNode):
                 if "policy_block" in (op.blocked_conditions if op else []):
                     state.metadata["policy_sensitive_operation"] = True
                 slot_missing: list[MissingField] = []
+                required_answers: list[RequiredAnswer] = []
                 for slot in required_slots:
                     if slot == "/operation/run_id":
                         run_id = str(state.working_memory.get("run_id") or target or "").strip()
                         if not run_id:
-                            slot_missing.append(
-                                MissingField(
+                            required_answers.append(
+                                _required_answer(
+                                    key="run_id",
                                     path="/operation/run_id",
-                                    prompt="対象の run_id を教えてください",
-                                    type="string",
-                                    required=True,
+                                    question="対象の run_id を教えてください",
+                                    reason="この operation は run_id が必須です。",
                                 )
                             )
                     elif slot == "/operation/clarify_answers":
                         clarify_answers = state.working_memory.get("clarify_answers")
                         if not isinstance(clarify_answers, dict) or not clarify_answers:
-                            slot_missing.append(
-                                MissingField(
+                            required_answers.append(
+                                _required_answer(
+                                    key="clarify_answers",
                                     path="/operation/clarify_answers",
-                                    prompt="再開時に反映する回答を1つ以上教えてください",
-                                    type="object",
-                                    required=True,
+                                    question="再開時に反映する回答を1つ以上教えてください",
+                                    reason="resume operation は path-preserving answers を必要とします。",
+                                    expected_type="object",
                                 )
                             )
-                state.missing_fields = slot_missing
-                if not state.missing_fields:
+                if str(selected).startswith("POST ") and not target:
+                    required_answers.append(
+                        _required_answer(
+                            key="target",
+                            path="/entity/target",
+                            question="対象を教えてください",
+                            reason="Action request は実行対象の具体化が必要です。",
+                        )
+                    )
+                if str(selected).startswith("POST ") and _parse_confirm(_get_answer(state, "/policy/confirm_execute")) is None:
+                    required_answers.append(
+                        _required_answer(
+                            key="confirm_execute",
+                            path="/policy/confirm_execute",
+                            question="レビュー後に実行してよいですか？（yes / no）",
+                            reason="PolicyGate に進む前に明示確認が必要です。",
+                            expected_type="boolean",
+                        )
+                    )
+                if not required_answers:
                     state.metadata["validated_operation"] = selected
                     state.working_memory["operation"] = {
                         "name": selected,
@@ -665,11 +943,26 @@ class FeasibilityCheckNode(BaseNode):
                     }
                     state.working_memory["uncertain_fields"] = []
                     _drop(state, "V_AMBIGUOUS_OPERATION")
+                else:
+                    _set_clarify_request(
+                        state,
+                        source_node="FeasibilityCheck",
+                        return_to="FeasibilityCheck",
+                        mode="slot_filling",
+                        goal=f"Collect the required execution slots for {selected}.",
+                        blocking_reason="missing_required_slot",
+                        current_hypothesis={"operation_name": selected},
+                        required_answers=required_answers,
+                    )
 
             if state.missing_fields:
-                state.return_to = "FeasibilityCheck"
-                state.violations.append(
-                    Violation(code="V_MISSING_FIELDS", severity=2, details={"count": len(state.missing_fields)})
+                _add_violation(
+                    state,
+                    code="V_MISSING_FIELDS",
+                    source_node="FeasibilityCheck",
+                    severity=2,
+                    details={"count": len(state.missing_fields)},
+                    message="Required execution inputs are still missing.",
                 )
 
         _append_execution_record(
@@ -704,11 +997,19 @@ class ClarifyNode(BaseNode):
         state.counters["node_visits"] += 1
         state.counters["clarify_attempts"] = state.counters.get("clarify_attempts", 0) + 1
         state.return_to = state.return_to or "FeasibilityCheck"
+        clarify_request = state.working_memory.get("clarify_request") if isinstance(state.working_memory.get("clarify_request"), dict) else {}
 
         if state.counters["clarify_attempts"] > 5:
             state.working_memory["exit_reason"] = "unresolved"
             state.working_memory["triage_category_if_failed"] = "missing_clarification"
-            state.violations.append(Violation(code="V_UNRECOVERABLE", severity=3, details={"reason": "clarify_limit"}))
+            _add_violation(
+                state,
+                code="V_UNRECOVERABLE",
+                source_node="Clarify",
+                severity=3,
+                details={"reason": "clarify_limit"},
+                message="Clarify exceeded the bounded attempt limit.",
+            )
             _append_execution_record(
                 state=state,
                 store=self.store,
@@ -720,14 +1021,29 @@ class ClarifyNode(BaseNode):
             )
             return state
 
-        provided = state.working_memory.pop("clarify_answers", None)
+        provided = state.working_memory.pop("resume_answers_by_path", None)
+        provided_metadata = state.working_memory.pop("resume_answer_metadata", None)
         if isinstance(provided, dict) and provided:
             _drop(state, "V_AWAITING_USER", "V_MISSING_FIELDS")
             state.working_memory["last_clarify_answer"] = provided
             if _is_user_exit(provided):
                 state.working_memory["exit_reason"] = "user_exit"
                 state.working_memory["triage_category_if_failed"] = "missing_clarification"
-                state.violations.append(Violation(code="V_USER_EXIT", severity=1, details={"reason": "user_exit"}))
+                result = ClarifyResult(
+                    answers_by_path=provided,
+                    answer_metadata=provided_metadata if isinstance(provided_metadata, dict) else {},
+                    clarify_round=state.counters["clarify_attempts"],
+                    user_exit=True,
+                )
+                state.working_memory["clarify_result"] = asdict(result)
+                _add_violation(
+                    state,
+                    code="V_USER_EXIT",
+                    source_node="Clarify",
+                    severity=1,
+                    details={"reason": "user_exit"},
+                    message="Clarify was terminated by the user.",
+                )
                 _append_execution_record(
                     state=state,
                     store=self.store,
@@ -737,105 +1053,92 @@ class ClarifyNode(BaseNode):
                     refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
                     result={
                         "status": "user_exit",
-                        "clarify_answer_raw": provided,
-                        "clarify_answer_metadata": {"user_exit": True},
+                        "clarify_result": asdict(result),
                         "return_to": None,
                     },
                 )
                 return state
 
-            metadata: dict[str, Any] = {}
-            op_name = str(provided.get("operation_name") or provided.get("operation_intent") or provided.get("name") or "").strip()
-            target = str(provided.get("target") or "").strip()
-            run_id = str(provided.get("run_id") or "").strip()
-            confirm = _parse_confirm(provided.get("operation_confirm") or provided.get("confirm"))
-            if op_name:
-                metadata["operation_intent"] = op_name
-                metadata["operation_name"] = op_name
-                state.working_memory["operation_name"] = op_name
-                state.working_memory["operation_intent"] = op_name
-                metadata["request_kind"] = "action"
-                state.metadata["request_kind"] = "action"
-                details = state.working_memory.get("intent_details")
-                if not isinstance(details, dict):
-                    details = {}
-                    state.working_memory["intent_details"] = details
-                details["request_kind"] = "action"
-            request_kind = str(provided.get("request_kind") or "").strip().lower()
-            if request_kind in {"action", "info"}:
-                metadata["request_kind"] = request_kind
-                state.metadata["request_kind"] = request_kind
-                details = state.working_memory.get("intent_details")
-                if not isinstance(details, dict):
-                    details = {}
-                    state.working_memory["intent_details"] = details
-                details["request_kind"] = request_kind
-            if target:
-                metadata["target"] = target
-                state.working_memory["target"] = target
-            if run_id:
-                metadata["run_id"] = run_id
-                state.working_memory["run_id"] = run_id
-            if confirm is not None:
-                metadata["operation_confirm"] = "yes" if confirm else "no"
-                state.working_memory["operation_confirm"] = "yes" if confirm else "no"
-
-            state.working_memory["clarify_answer_metadata"] = metadata
+            allowed_paths = {item.get("path") for item in clarify_request.get("required_answers", []) if isinstance(item, dict)}
+            supported_paths = set(PATH_TO_WORKING_MEMORY_KEY) | {"/ext/user_exit"}
+            sanitized = {path: value for path, value in provided.items() if path in allowed_paths or path in supported_paths}
+            metadata = provided_metadata if isinstance(provided_metadata, dict) else {}
+            result = ClarifyResult(
+                answers_by_path=sanitized,
+                answer_metadata=metadata,
+                clarify_round=state.counters["clarify_attempts"],
+                user_exit=False,
+            )
+            state.working_memory["clarify_result"] = asdict(result)
+            state.working_memory["answers_by_path"] = dict(_get_answers_by_path(state), **sanitized)
+            state.working_memory["answer_metadata_by_path"] = {
+                **(state.working_memory.get("answer_metadata_by_path") if isinstance(state.working_memory.get("answer_metadata_by_path"), dict) else {}),
+                **metadata,
+            }
+            resolved_paths = state.working_memory.get("resolved_paths")
+            if not isinstance(resolved_paths, list):
+                resolved_paths = []
+            for path in sanitized:
+                if path not in resolved_paths:
+                    resolved_paths.append(path)
+            state.working_memory["resolved_paths"] = resolved_paths
+            state.working_memory["clarify_answer_metadata"] = {
+                PATH_TO_WORKING_MEMORY_KEY.get(path, path): value for path, value in sanitized.items()
+            }
+            _apply_answer_aliases(state)
             state.working_memory["exit_reason"] = "processable"
-            state.missing_fields = []
             _append_execution_record(
                 state=state,
                 store=self.store,
                 project_root=self.project_root,
                 node="Clarify",
-                plan=["Normalize clarify answer", "Update governed state", "Return via return_to"],
+                plan=["Collect path-preserving answers", "Store clarify_result", "Return via return_to"],
                 refs={"spec_refs": state.metadata.get("spec_refs", []), "referenced_packs": state.metadata.get("referenced_packs", [])},
                 result={
                     "status": "answered",
-                    "clarify_answer_raw": provided,
-                    "clarify_answer_metadata": metadata,
-                    "updated_missing_fields": [asdict(mf) for mf in state.missing_fields],
-                    "updated_uncertain_fields": state.working_memory.get("uncertain_fields", []),
-                    "updated_violation_vector": [asdict(v) for v in state.violations],
+                    "clarify_result": asdict(result),
+                    "resolved_paths": resolved_paths,
                     "return_to": state.return_to,
                 },
             )
             return state
 
-        mode = "slot_filling"
-        if _has(state, "V_AMBIGUOUS_OPERATION"):
-            mode = "disambiguation"
-        if _has(state, "V_POLICY_BLOCK"):
-            mode = "policy"
-        goal = {
-            "disambiguation": "execute前に候補操作を確定する",
-            "slot_filling": "実行に必要な必須項目を充足する",
-            "policy": "policy条件を満たす実行計画に修正する",
-        }[mode]
-        priority_queue = [mf.path for mf in state.missing_fields] + [
-            str(x.get("path")) for x in state.working_memory.get("uncertain_fields", []) if isinstance(x, dict)
-        ]
+        mode = str(clarify_request.get("mode") or "slot_filling")
+        goal = str(clarify_request.get("goal") or "Collect the minimum information required to continue.")
+        required_answers = clarify_request.get("required_answers") if isinstance(clarify_request.get("required_answers"), list) else []
+        priority_queue = [str(item.get("path")) for item in required_answers if isinstance(item, dict)]
         state.working_memory["clarify_mode"] = mode
         state.working_memory["clarify_goal"] = goal
         state.working_memory["clarify_priority_queue"] = priority_queue
 
-        missing_for_llm = [asdict(mf) for mf in state.missing_fields]
         try:
-            qs = self.llm.generate_clarify_questions(state.input_text, missing_for_llm)
+            qs = self.llm.generate_clarify_questions(state.input_text, required_answers)
         except Exception as e:
-            state.violations.append(
-                Violation(code="V_LLM_RUNTIME_UNAVAILABLE", severity=3, details={"reason": str(e), "node": "Clarify"})
+            _add_violation(
+                state,
+                code="V_LLM_RUNTIME_UNAVAILABLE",
+                source_node="Clarify",
+                severity=3,
+                details={"reason": str(e), "node": "Clarify"},
+                message="Clarify could not reach the LLM runtime.",
             )
             state.working_memory["triage_category_if_failed"] = "llm_runtime_unavailable"
             qs = []
         if not qs:
-            qs = [mf.prompt for mf in state.missing_fields] or ["不足情報を教えてください"]
+            qs = [str(item.get("question")) for item in required_answers if isinstance(item, dict)] or ["不足情報を教えてください"]
 
         state.working_memory["clarify_questions"] = qs
         state.working_memory["last_clarify_question"] = qs[0]
         state.working_memory["exit_reason"] = "unresolved"
         _drop(state, "V_AWAITING_USER")
-        state.violations.append(Violation(code="V_AWAITING_USER", severity=1, details={"reason": "needs_user_input"}))
+        _add_violation(
+            state,
+            code="V_AWAITING_USER",
+            source_node="Clarify",
+            severity=1,
+            details={"reason": "needs_user_input"},
+            message="Clarify is waiting for user input.",
+        )
         _append_execution_record(
             state=state,
             store=self.store,
@@ -849,6 +1152,7 @@ class ClarifyNode(BaseNode):
                 "clarify_goal": goal,
                 "clarify_attempt_count": state.counters["clarify_attempts"],
                 "clarify_question": qs,
+                "clarify_request": clarify_request,
                 "return_to": state.return_to,
             },
         )
@@ -866,13 +1170,25 @@ class PolicyGateNode(BaseNode):
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         policy_context = str(state.metadata.get("policy_excerpt") or "")
+        confirm = _parse_confirm(_get_answer(state, "/policy/confirm_execute"))
+        validated_operation = str(state.metadata.get("validated_operation") or "")
         decision = self.llm.policy_gate_check(
             input_text=state.input_text,
             policy_context=policy_context,
             request_kind=str(state.metadata.get("request_kind") or ""),
         )
+        requires_confirm = validated_operation.startswith(("POST ", "PUT ", "PATCH ", "DELETE "))
+        if state.task_type == "Request" and state.metadata.get("request_kind") == "action" and requires_confirm and confirm is not True:
+            decision = {"decision": "block", "reason": "confirm_execute_required"}
         if decision.get("decision") == "block":
-            state.violations.append(Violation(code="V_POLICY_BLOCK", severity=3, details={"rule": decision.get("reason", "policy_block")}))
+            _add_violation(
+                state,
+                code="V_POLICY_BLOCK",
+                source_node="PolicyGate",
+                severity=3,
+                details={"rule": decision.get("reason", "policy_block")},
+                message="Policy gate blocked the request.",
+            )
 
         _append_execution_record(
             state=state,
@@ -896,18 +1212,25 @@ class PolicyGateNode(BaseNode):
 class ExecuteNode(BaseNode):
     node_type = "Execute"
 
-    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path):
+    def __init__(self, llm: LLMClient, store: EvidenceStore, project_root: Path, executor: OperationExecutor):
         self.llm = llm
         self.store = store
         self.project_root = project_root
+        self.executor = executor
 
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         request_kind = state.metadata.get("request_kind")
+        validated_operation = str(state.metadata.get("validated_operation") or "")
         if state.task_type == "Request" and request_kind == "action":
-            if not state.metadata.get("validated_operation"):
-                state.violations.append(
-                    Violation(code="V_CONTRACT_MISMATCH", severity=3, details={"reason": "operation_not_validated"})
+            if not validated_operation:
+                _add_violation(
+                    state,
+                    code="V_CONTRACT_MISMATCH",
+                    source_node="Execute",
+                    severity=3,
+                    details={"reason": "operation_not_validated"},
+                    message="Execution requires a validated contract-grounded operation.",
                 )
                 _append_execution_record(
                     state=state,
@@ -921,21 +1244,34 @@ class ExecuteNode(BaseNode):
                 return state
 
         try:
-            target = state.working_memory.get("target")
-            user_text = state.input_text
-            if isinstance(target, str) and target.strip():
-                user_text = f"{state.input_text}\nTarget: {target.strip()}"
-            state.working_memory["result"] = self.llm.answer(
-                user_text,
-                state.task_type or "Query",
-                spec_context=state.metadata.get("spec_excerpt") if isinstance(state.metadata.get("spec_excerpt"), str) else None,
-            )
-            state.metadata["llm_used"] = True
-        except (LLMRateLimitError, LLMTransientError, Exception) as e:
+            if state.task_type == "Request" and request_kind == "action":
+                execution = self.executor.execute(validated_operation, state)
+                state.working_memory["execution_output"] = execution
+                state.working_memory["result"] = str(execution.get("summary") or "")
+                state.metadata["llm_used"] = False
+            else:
+                target = state.working_memory.get("target")
+                user_text = state.input_text
+                if isinstance(target, str) and target.strip():
+                    user_text = f"{state.input_text}\nTarget: {target.strip()}"
+                state.working_memory["result"] = self.llm.answer(
+                    user_text,
+                    state.task_type or "Query",
+                    spec_context=state.metadata.get("spec_excerpt") if isinstance(state.metadata.get("spec_excerpt"), str) else None,
+                )
+                state.metadata["llm_used"] = True
+        except (OperationExecutionError, LLMRateLimitError, LLMTransientError, Exception) as e:
             state.metadata["llm_used"] = False
             state.metadata["llm_error"] = str(e)
             state.working_memory["result"] = f"[llm_error_fallback] {e}"
-            state.violations.append(Violation(code="V_EXECUTION_ERROR", severity=2, details={"reason": "llm_error"}))
+            _add_violation(
+                state,
+                code="V_EXECUTION_ERROR",
+                source_node="Execute",
+                severity=2,
+                details={"reason": "llm_error"},
+                message="Execution failed while calling the LLM runtime.",
+            )
 
         _append_execution_record(
             state=state,
@@ -948,7 +1284,12 @@ class ExecuteNode(BaseNode):
                 "referenced_packs": state.metadata.get("referenced_packs", []),
                 "contract_refs": ["specs/contract_pack/contract_pack.md#2-runs"],
             },
-            result={"status": "error" if _has(state, "V_EXECUTION_ERROR") else "ok"},
+            result={
+                "status": "error" if _has(state, "V_EXECUTION_ERROR") else "ok",
+                "operation_name": validated_operation or None,
+                "execution_output": state.working_memory.get("execution_output"),
+                "resolved_paths": state.working_memory.get("resolved_paths", []),
+            },
         )
         return state
 
@@ -963,7 +1304,14 @@ class VerifyNode(BaseNode):
     def run(self, state: NodeState) -> NodeState:
         state.counters["node_visits"] += 1
         if "result" not in state.working_memory:
-            state.violations.append(Violation(code="V_METADATA_INVALID", severity=2, details={"missing": "result"}))
+            _add_violation(
+                state,
+                code="V_METADATA_INVALID",
+                source_node="Verify",
+                severity=2,
+                details={"missing": "result"},
+                message="Verify could not find a result in working memory.",
+            )
         _append_execution_record(
             state=state,
             store=self.store,
@@ -1051,6 +1399,7 @@ class GovernanceRuntime:
         self.router = Router()
         cfg = llm_cfg or LLMConfig()
         self.llm = LLMClient(cfg)
+        self.executor = OperationExecutor()
         contract_path = self.project_root / "specs" / "contract_pack" / "contract_pack.md"
         self.contract_catalog = ContractCatalog.from_markdown(contract_path)
         self.nodes: dict[NodeType, BaseNode] = {
@@ -1059,7 +1408,7 @@ class GovernanceRuntime:
             "FeasibilityCheck": FeasibilityCheckNode(self.llm, store, project_root, self.contract_catalog),
             "Clarify": ClarifyNode(self.llm, store, project_root),
             "PolicyGate": PolicyGateNode(self.llm, store, project_root),
-            "Execute": ExecuteNode(self.llm, store, project_root),
+            "Execute": ExecuteNode(self.llm, store, project_root, self.executor),
             "Verify": VerifyNode(store, project_root),
             "Audit": AuditNode(store, project_root),
         }
@@ -1129,4 +1478,5 @@ class GovernanceRuntime:
 
         state.metadata["llm_calls"] = self.llm.calls
         state.metadata["llm_external_calls"] = self.llm.external_calls
+        state.metadata["updated_at"] = _now_iso()
         return state, trace, status

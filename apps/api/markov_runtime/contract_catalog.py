@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-_ENDPOINT_RE = re.compile(r"(GET|POST|PUT|PATCH|DELETE)\s+(/\S+)")
+_ENDPOINT_RE = re.compile(r"(GET|POST|PUT|PATCH|DELETE)\s+`?(/[^`\s]+)`?")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}|[ぁ-んァ-ン一-龠ー]{2,}")
 
 
@@ -16,8 +16,17 @@ class OperationEntry:
     path: str
     aliases: list[str]
     summary: str = ""
+    title: str = ""
+    description: str = ""
+    user_labels: list[str] = field(default_factory=list)
+    disambiguation_examples: list[dict[str, str]] = field(default_factory=list)
+    slot_descriptions: dict[str, str] = field(default_factory=dict)
+    slot_reasoning: dict[str, str] = field(default_factory=dict)
     required_slots: list[str] = field(default_factory=list)
     blocked_conditions: list[str] = field(default_factory=list)
+    clarify_templates: dict[str, dict[str, object]] = field(default_factory=dict)
+    execution_contract: dict[str, str] = field(default_factory=dict)
+    evidence_defaults: dict[str, bool] = field(default_factory=dict)
     contract_constraints: list[str] = field(default_factory=list)
 
 
@@ -42,7 +51,7 @@ class ContractCatalog:
         ops: list[OperationEntry] = []
         for i, line in enumerate(lines):
             stripped = line.strip().lstrip("#").strip()
-            m = _ENDPOINT_RE.search(stripped)
+            m = _ENDPOINT_RE.search(line)
             if not m:
                 continue
             method, endpoint = m.groups()
@@ -60,10 +69,41 @@ class ContractCatalog:
                     path=endpoint,
                     aliases=_build_aliases(method, endpoint, summary),
                     summary=summary,
+                    title=_default_title(method, endpoint),
+                    description=summary,
+                    user_labels=_build_aliases(method, endpoint, summary),
+                    disambiguation_examples=_build_disambiguation_examples(method, endpoint),
+                    slot_descriptions=_slot_descriptions(_infer_required_slots(op_id)),
+                    slot_reasoning=_slot_reasoning(_infer_required_slots(op_id)),
                     required_slots=_infer_required_slots(op_id),
                     blocked_conditions=_infer_blocked_conditions(op_id),
+                    clarify_templates={
+                        "slot_filling": {
+                            "goal": f"Collect the required execution slots for {op_id}.",
+                            "success_condition": {"all_required_answers_present": True},
+                        }
+                    },
+                    execution_contract={"method": method, "path": endpoint},
+                    evidence_defaults={"record_operation": True, "record_refs": True},
                     contract_constraints=[],
                 )
+            )
+        if not any(op.operation_id == "GET /health" for op in ops):
+            ops.insert(
+                0,
+                OperationEntry(
+                    operation_id="GET /health",
+                    method="GET",
+                    path="/health",
+                    aliases=_build_aliases("GET", "/health", "Health check"),
+                    summary="Health check",
+                    title="Check health",
+                    description="Check runtime health.",
+                    user_labels=_build_aliases("GET", "/health", "Health check"),
+                    disambiguation_examples=[{"when_user_says": "ヘルス確認して", "interpretation": "GET /health"}],
+                    execution_contract={"method": "GET", "path": "/health"},
+                    evidence_defaults={"record_operation": True, "record_refs": True},
+                ),
             )
         return cls(ops)
 
@@ -118,6 +158,13 @@ class ContractCatalog:
         ranked = _dedupe_ranked(scored, 1)
         return ranked[0] if ranked else None
 
+    def resolution_context(self, limit: int = 12) -> str:
+        lines: list[str] = []
+        for operation in self.operations[:limit]:
+            labels = ", ".join(operation.user_labels[:6] or operation.aliases[:6])
+            lines.append(f"- {operation.operation_id} | labels: {labels}")
+        return "\n".join(lines)
+
 
 def _build_aliases(method: str, endpoint: str, summary: str) -> list[str]:
     aliases = {
@@ -133,16 +180,20 @@ def _build_aliases(method: str, endpoint: str, summary: str) -> list[str]:
     e = endpoint.lower()
     if e == "/health":
         aliases.update({"health", "稼働", "ヘルス", "healthcheck"})
-    if e == "/api/runs":
+    if e in {"/api/runs", "/runs"}:
         aliases.update({"run", "runs", "実行", "開始", "作成"})
-    if e in {"/api/runs/:run_id", "/api/runs/{run_id}"}:
-        aliases.update({"参照", "詳細", "run_id", "状態"})
+    if e in {"/api/runs/:run_id", "/api/runs/{run_id}", "/runs/:run_id", "/runs/{run_id}"}:
+        aliases.update({"参照", "詳細", "run_id", "状態", "実行結果", "結果参照", "結果確認", "run結果"})
+    if e.endswith("/trace"):
+        aliases.update({"trace", "実行履歴", "履歴", "トレース", "blocker", "証跡確認"})
     if e.endswith("/evidence/context"):
         aliases.update({"context", "snapshot", "証跡", "コンテキスト"})
     if e.endswith("/evidence/executions"):
         aliases.update({"execution", "executions", "records", "履歴"})
     if e.endswith("/resume"):
         aliases.update({"resume", "再開", "続行"})
+    if e.startswith("/runs"):
+        aliases.add(e.replace("/runs", "/api/runs"))
     return sorted(a for a in aliases if a)
 
 
@@ -160,6 +211,50 @@ def _infer_blocked_conditions(operation_id: str) -> list[str]:
     if operation_id.startswith("POST ") or operation_id.startswith("PUT ") or operation_id.startswith("PATCH ") or operation_id.startswith("DELETE "):
         conditions.append("policy_block")
     return conditions
+
+
+def _default_title(method: str, endpoint: str) -> str:
+    if endpoint == "/health":
+        return "Check health"
+    if endpoint == "/api/runs":
+        return "Create governed run"
+    if endpoint.endswith("/resume"):
+        return "Resume governed run"
+    if endpoint.endswith("/evidence/context"):
+        return "Get context snapshot"
+    if endpoint.endswith("/evidence/executions"):
+        return "Get execution records"
+    return f"{method} {endpoint}"
+
+
+def _build_disambiguation_examples(method: str, endpoint: str) -> list[dict[str, str]]:
+    if endpoint == "/health":
+        return [{"when_user_says": "ヘルス確認して", "interpretation": f"{method} {endpoint}"}]
+    if endpoint == "/api/runs":
+        return [{"when_user_says": "実行して", "interpretation": f"{method} {endpoint}"}]
+    if endpoint.endswith("/resume"):
+        return [{"when_user_says": "止まった run を再開して", "interpretation": f"{method} {endpoint}"}]
+    return []
+
+
+def _slot_descriptions(slots: list[str]) -> dict[str, str]:
+    descriptions: dict[str, str] = {}
+    for slot in slots:
+        if slot == "/operation/run_id":
+            descriptions["run_id"] = "Identifier of the governed run to resume or inspect."
+        elif slot == "/operation/clarify_answers":
+            descriptions["clarify_answers"] = "Path-preserving answers collected from Clarify."
+    return descriptions
+
+
+def _slot_reasoning(slots: list[str]) -> dict[str, str]:
+    reasoning: dict[str, str] = {}
+    for slot in slots:
+        if slot == "/operation/run_id":
+            reasoning["run_id"] = "Needed to bind the runtime action to a concrete governed run."
+        elif slot == "/operation/clarify_answers":
+            reasoning["clarify_answers"] = "Needed so resume can re-enter the correct return_to node."
+    return reasoning
 
 
 def _dedupe_ranked(scored: list[tuple[int, str]], limit: int) -> list[str]:

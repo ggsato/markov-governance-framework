@@ -1,73 +1,60 @@
-# delta.md
+# Delta Pack — ClarifyRequest-Centered Runtime Refactor
 
-## Title
-ContractCatalog Grounding for Classify and Feasibility
+## 1. Why
 
-## Why
+The current runtime hides too much blocker meaning inside node-specific missing-field lists and prompt text.
+This makes Clarify repetitive, weakly explainable, and structurally overloaded.
 
-現行の Classify-Clarify ループは、LLM-backed・fail-closed・violation-based uncertainty という中核は満たしているが、次の弱点が残っている。
+This delta exists to make blocker semantics explicit, keep nodes as state compressors, and preserve Markov-style reproducibility through clearer state, transitions, and evidence.
 
-1. `candidate_operations` 抽出に暫定的なヒント層が残っており、runtime 側の語句ヒントに依存する比率が高い
-2. FeasibilityCheck の contract grounding が弱く、`contract_excerpt` または等価な contract/catalog context が不足しても動作しうる経路がある
-3. その結果、自然文 → candidate operation → feasibility → clarify / proceed の連鎖が、Contract Pack に十分 grounded されない場合がある
+## 2. What
 
-本deltaの目的は、Classify と Feasibility を **ContractCatalog / contract grounding 主体**に強化し、暫定ヒント層を補助へ後退させることである。
+Implement the following changes only:
 
-## What will change
+1. Add `ClarifyRequest` and `ClarifyResult` as first-class runtime/state objects.
+2. Refactor `ClassifyNode` to emit structured `clarify_request` when classification cannot advance.
+3. Refactor `FeasibilityCheckNode` to emit structured `clarify_request` when execution preconditions are not met.
+4. Simplify `ClarifyNode` so it reads `clarify_request`, collects path-preserving answers, and returns `clarify_result`.
+5. Change resume API and UI so answers preserve full schema paths.
+6. Route unclear or insufficient answer normalization back to `return_to` node instead of keeping interpretation inside Clarify.
+7. Extend `Execution Record` to include resolved clarify paths for MVP.
+8. Extend `ContractCatalog` with minimal clarification-support metadata required by the Spec Pack.
+9. Keep candidate operation resolution scoped to a single app context in MVP.
+10. Support attachment retention on run creation, and only add attachment-based candidate extraction if feasible through the existing OpenAI API path without external services.
+11. Treat natural-language candidate extraction as LLM-first, while keeping execution eligibility grounded to ContractCatalog or contract excerpt.
 
-今回の変更では、以下を導入または明示する。
+## 3. Non-target
 
-1. runtime 起動時または初回参照時に `ContractCatalog` を構築する
-2. `candidate_operations` は ContractCatalog 検索を主根拠として抽出する
-3. LLM は candidate generation の補助または rerank に利用してよいが、catalog に存在しない操作を既知操作として確定してはならない
-4. FeasibilityCheck は ContractCatalog の
-   - operation id
-   - aliases
-   - required slots
-   - blocked conditions
-   - contract constraints
-   を主根拠として判定する
-5. contract grounding が不足する場合は `V_CONTRACT_GROUNDING_MISSING` を violation として記録し、Request(action) は fail-closed で停止する
-6. 暫定ヒント層が使用された場合、その事実を evidence に記録する
+Do not change the following in this turn:
 
-## What must remain stable
+1. Do not redesign Governance Runtime as a whole.
+2. Do not make Router inspect raw free text for routing decisions.
+3. Do not add multi-app candidate resolution inside one candidate set.
+4. Do not add third-party attachment parsing services.
+5. Do not add unrelated domain features.
+6. Do not broaden Ops Pack scope beyond what this delta directly requires.
 
-以下は変更してはならない。
+## 4. Acceptance Criteria
 
-- Single Surface Input
-- no-skip
-- Policy Gate
-- Evidence-first
-- fail-closed
-- Classify-Clarify is LLM-backed
-- 特定ベンダ非依存の Contract / Spec
-- デフォルト実装は OpenAI 互換
-- `return_to` による resume semantics
-- governed state / allowed transitions / gates / evidence を検証対象とする方針
+1. A blocked run exposes a structured `clarify_request` with goal, blocking reason, required answers, and success condition.
+2. `ClassifyNode` and `FeasibilityCheckNode` can each generate a structured clarify blocker without relying on prompt-only missing-field semantics.
+3. `ClarifyNode` returns path-preserving `answers_by_path`.
+4. If Clarify cannot confidently normalize an answer, control returns to `return_to` node for final judgment.
+5. Resume UI and API preserve full schema paths end-to-end.
+6. `Router` remains state-based and does not route using raw user text.
+7. `Execution Record` stores resolved clarify paths when clarification occurs.
+8. `ContractCatalog` includes required MVP clarification-support metadata.
+9. Existing tests are preserved or updated so that contract-driven behavior is verified without reducing coverage.
 
-## Non-targets
+## 5. Migration
 
-今回のdeltaでは、以下は対象外とする。
+Migration is required at the application/state-schema level.
 
-- 実アプリ固有の operation catalog 詳細設計
-- ai-expense など外部アプリとの統合
-- Policy Gate の本質変更
-- Evidence schema の全面再設計
-- 特定 LLM ベンダ固有機能への依存
-- product-specific UI/UX の拡張
+Expected migration shape:
 
-## Acceptance Criteria
+- add shared schema types
+- adapt runtime state storage
+- adapt clarify/resume payloads
+- preserve compatibility only as a temporary shim if necessary
 
-- AC-CG-01 ContractCatalog が利用可能な場合、`candidate_operations` は catalog grounding を根拠に生成される
-- AC-CG-02 `contract_excerpt` または等価な contract/catalog grounding が不足する場合、`V_CONTRACT_GROUNDING_MISSING` が記録され、Request(action) は fail-closed で停止する
-- AC-CG-03 FeasibilityCheck は required slots / blocked conditions / contract constraints を catalog から参照して `missing_fields` を算出する
-- AC-CG-04 Clarify 後の `missing_fields` 再計算は catalog / contract grounding に基づく
-- AC-CG-05 暫定ヒント層が使われた場合、その事実が evidence に記録される
-- AC-CG-06 live / stub / UI テストで、grounding 不足時に proceed しないことが確認できる
-
-## Migration / rollout notes
-
-- 既存のヒント層は即時削除ではなく、暫定 fallback として残してよい
-- ただし fallback は ContractCatalog より優先してはならない
-- fallback 使用時は evidence に `fallback_hint_used=true` または等価な記録を残すこと
-- 実アプリ接続時は、app-specific catalog を ContractCatalog に接続して拡張する
+No external data migration or infrastructure migration is required in this delta.

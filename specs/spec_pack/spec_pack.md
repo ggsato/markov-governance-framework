@@ -1,13 +1,15 @@
 # Spec Pack: Markov Governance Framework Demo
 
-本Spec Packは「Markov Governance Framework を動くデモとして見せる」ための **MVPスコープ凍結** と、実装・テスト・UI/UX の最低要件を固定する。  
+本Spec Packは「Markov Governance Framework を動くデモとして見せる」ための **仕様全体** を定義する。  
+本書は差分のみを記す文書ではない。既存の仕様全体を保持したうえで、今回の継続開発で確定した変更を**織り込み済みの最新版**として示す。  
 LAW の品質基準を満たすこと。  
-今回の差分では、**Classify-Clarify ループをフレームワークの中核として強化**し、アプリ側に90年代AI的な過細な定義を押し込まなくても、曖昧入力を governed state に圧縮できることを目標にする。
+今回の変更では、**Classify-Clarify ループをフレームワークの中核として再整理し、Clarify を賢くするのではなく ClarifyRequest を first-class object として構造化する**。
 
 重要:
 - 本フレームワークは **LLM を前提**とする。LLM 不在ではそもそもの意味が成立しない
 - ただし統治レイヤは **特定LLMに依存しない**
 - 既定実装は **OpenAI 互換API** とする
+- OpenAI API だけで添付処理から構造化候補抽出まで届く場合、MVPでもそこまで行ってよい。外部サービスが必要な場合、MVPでは添付は保持に留める
 
 ---
 
@@ -20,6 +22,7 @@ LAW の品質基準を満たすこと。
   を必ず保存できる
 - Clarify がどのノードからでも入れて、`return_to` によって収束する
 - 曖昧入力に対し、候補操作・不足情報・不確実性を state に落とし込み、未確定のまま execute に進めない
+- Clarify request は「不足項目一覧」ではなく **進行不能理由と解消条件を持つ構造化オブジェクト** として state に保持される
 
 フレームワークの核は「答えの再現」ではなく「同じ governed state から同じ遷移制約と証跡が成立する」こと（Markov-reproducible）である。
 
@@ -42,11 +45,15 @@ LAW の品質基準を満たすこと。
     - spec routing
     - internal spec lookup
     - operation candidate extraction
+    - clarify_request generation
   - Clarify
     - disambiguation
     - slot_filling
     - policy
+    - path-preserving answers_by_path generation
   - FeasibilityCheck
+    - required slots / blocked conditions evaluation
+    - clarify_request generation
   - PolicyGate
   - Execute
   - Verify
@@ -61,6 +68,7 @@ LAW の品質基準を満たすこと。
 - Run 参照
 - Run resume
 - Evidence 参照
+- ContractCatalog / operations 参照
 
 **UI（Human operator のデモUI）**
 - 入力フォーム（Single Surface Input）
@@ -82,6 +90,8 @@ LAW の品質基準を満たすこと。
   - contract grounding status
   - catalog size
   - fallback usage
+- resolved paths 表示
+  - clarify により解消された path 一覧
 
 ### 2.2 非対象（MVPではやらない）
 
@@ -92,6 +102,8 @@ LAW の品質基準を満たすこと。
 - 分散実行
 - LLM ベンダ固有機能への依存
 - 実アプリ固有の詳細 contract_constraints モデリング
+- 複数 governed application network をまたぐ operation 候補解決
+- OpenAI API 単独では実現できない外部添付解析パイプライン
 
 ---
 
@@ -104,6 +116,7 @@ LAW の品質基準を満たすこと。
 - Evidence への導線は常に見える
 - LLM設定は結果画面または evidence から監査可能である
 - grounding 状態と fallback 使用有無が結果画面または evidence から監査可能である
+- Clarify 回答入力は **path を落とさず**送信できる
 
 実装案:
 - FastAPI + Jinja2 テンプレート + Tailwind CDN
@@ -117,6 +130,7 @@ LAW の品質基準を満たすこと。
 - Clarify は state repair operator であり、Gate 前専用ではない
 - Evidence が書けない場合は **未完了** 扱い
 - 本デモは **LLM-backed** である。Classify / Clarify は LLM 呼び出しを前提とし、stub だけで意味を代替しない
+- Router は `task_type`、violations、`return_to`、policy outcome のみを見てよい。operation 名や free text を直接見ない
 
 ### 4.1 Request fail-closed
 
@@ -125,7 +139,7 @@ Request（特に action）は **「実行可能だと Contract で証明でき�
 - Classify は意図推定と候補操作整理までを担当する
 - 実行可能性判定（required slots の算出と充足チェック、blocked 条件の確認）は FeasibilityCheck が担当する
 - Request(action) で必須スロットが未充足の場合:
-  - `missing_fields` を Contract 駆動で算出して返す
+  - `clarify_request.required_answers` を Contract 駆動で算出して返す
   - `status = needs_clarification`
   - `return_to = FeasibilityCheck`
 - Clarify 後は必ず `return_to` に復帰し、充足時のみ PolicyGate → Execute に進む
@@ -152,6 +166,7 @@ heuristic rules は補助として用いてよいが、heuristic 単独で execu
 - OpenAI 固有の出力形式に依存しない
 - 他の OpenAI 互換APIに差し替えても、state / gate / evidence の契約は変えない
 - LLM が利用不能なときに固定辞書だけで意味を代替して成功扱いにしない
+- 添付ファイルは OpenAI API 単独で処理できる範囲のみ MVP の対象に含める
 
 ### 4.3 Classify-Clarify loop
 
@@ -162,11 +177,14 @@ Classify-Clarify ループは「intent を当てる処理」ではなく、**曖
 - Request のとき `request_kind` を確定する
 - `referenced_packs` を spec routing 規則から決める
 - `spec_refs` を内部Spec照会で生成する
-- `candidate_operations` を Contract Pack / ContractCatalog から抽出する
+- `candidate_operations` を自然文入力から LLM で推定する
+- 推定した `candidate_operations` を Contract Pack / ContractCatalog または contract excerpt に grounded する
 - `selected_operation_candidate` と `candidate_confidence` を決める
 - `uncertain_fields` の初期集合を作る
+- `clarify_request` を生成する。ただし free-form prompt の寄せ集めではなく、blocking reason / goal / required answers / success condition を持つ構造として生成する
 
 #### Clarify の責務
+- `clarify_request` を読み取る
 - `clarify_mode` を選ぶ
   - `disambiguation`
   - `slot_filling`
@@ -174,7 +192,8 @@ Classify-Clarify ループは「intent を当てる処理」ではなく、**曖
 - 最重要違反を先に潰す `clarify_goal` を決める
 - `clarify_priority_queue` を作る
 - 1回の質問で解消できる範囲を優先する
-- 回答を raw text のまま戻さず、metadata 化して state を更新する
+- 回答を **path-preserving** な `answers_by_path` として返す
+- 軽微な型整形はしてよいが、正規化不能な場合はその場で確定せず `return_to` 先へ戻す
 
 #### Clarify exit conditions
 - `processable`
@@ -188,9 +207,51 @@ Classify-Clarify ループは「intent を当てる処理」ではなく、**曖
 - 同レベルの違反はまとめて質問してよい
 - bounded steps 内に収束しない場合は fail-closed に止まる
 
-#### 4.3.1 ContractCatalog-grounded candidate extraction
+#### 4.3.1 ClarifyRequest semantics
 
-`candidate_operations` は runtime 側の ad-hoc キーワード上書きではなく、**ContractCatalog または contract excerpt を根拠**として抽出することを原則とする。
+`clarify_request` は `missing_fields` の上位概念であり、最低限以下を含む。
+
+- `source_node`
+- `return_to`
+- `mode`
+- `goal`
+- `blocking_reason`
+- `current_hypothesis`
+- `required_answers`
+- `success_condition`
+- `candidate_answers`（任意）
+
+`required_answers` は少なくとも以下を含む。
+- `key`
+- `path`
+- `question`
+- `reason`
+- `expected_type`
+- `required`
+- `enum`（任意）
+
+Clarify は `question` だけを使ってはならない。  
+少なくとも `goal`、`blocking_reason`、`success_condition` を参照し、何のために何を聞くのかが state から追跡可能でなければならない。
+
+#### 4.3.2 Path schema rule
+
+`required_answers[].path` および `answers_by_path` の path は、固定列挙に閉じない。  
+ただし無秩序な自由文字列ではなく、runtime が認識できる一定の path ルールに従うこと。
+
+最低限、以下のような名前空間を許可する。
+- `/intent/*`
+- `/operation/*`
+- `/policy/*`
+- `/entity/*`
+- `/attachments/*`
+- `/ext/*`
+
+MVP では path-preserving を優先し、UI も API も path を落として最後のセグメントのみで扱ってはならない。
+
+#### 4.3.3 LLM-first candidate extraction with Contract grounding
+
+`candidate_operations` の一次生成は、自然文入力を LLM で解釈して行ってよい。  
+ただし execute に進める前に、各 candidate は **ContractCatalog または contract excerpt に grounded** されていなければならない。
 
 ContractCatalog は少なくとも以下を含む。
 - `operation_id`
@@ -200,24 +261,36 @@ ContractCatalog は少なくとも以下を含む。
 - `summary`
 - `required_slots`
 - `blocked_conditions`
+- `user_labels`
+- `slot_descriptions`
+- `clarify_templates`
+
+以下は任意拡張として許可する。
+- `disambiguation_examples`
+- `slot_reasoning`
+- `evidence_defaults`
+- `contract_constraints`
 
 `required_slots` は、当該 operation を processable state に進めるために最低限必要な項目を表す。  
 `blocked_conditions` は、当該 operation が現在の governed state または policy / contract 条件の下で進行不可である条件を表す。
 
-`contract_constraints` は将来拡張として許可されるが、本仕様の最小要件には含めない。  
 本段階で必要なのは、少なくとも
 - candidate grounding
-- grounded `missing_fields` computation
+- grounded `clarify_request` generation
+- grounded `missing_fields` / blockers computation
 - fail-closed blocking
 
 を成立させることである。
 
-LLM は candidate generation の補助または rerank に利用してよい。  
+LLM は自然文からの candidate generation の一次ソースとして利用してよい。  
 ただし、catalog に存在しない action を既知操作として確定してはならない。
+
+Classify / Clarify の責務は、自然文を `operation candidate` と不足条件へ圧縮することである。  
+Execute は、圧縮後に grounded 済みの `operation_id` を受けて実行するだけであり、自然文解釈を担わない。
 
 catalog grounding が不足する場合、runtime は `V_CONTRACT_GROUNDING_MISSING` を記録し、Clarify または fail-closed に送ること。
 
-#### 4.3.2 Fallback hint policy
+#### 4.3.4 Fallback hint policy
 
 暫定的なヒント層は fallback としてのみ許可される。  
 fallback は ContractCatalog より優先してはならない。
@@ -262,8 +335,9 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
 
 - Classify 結果を runtime 側の ad-hoc キーワード分岐で上書きしてはならない
 - 不確実性は `violation` として表現し、Clarify で収束させること
-- Router の遷移判断は `state + violation` を根拠にすること
+- Router の遷移判断は `state + violation + return_to + policy outcome` を根拠にすること
 - Policy 判定は `specs/ops_pack/policy.md` 等の policy pack を根拠に行うこと
+- 単一アプリ選択後の `candidate_operations` は当該アプリ内に閉じる
 
 ### 4.6 Forbidden shortcuts
 
@@ -271,6 +345,8 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
 - Contract 未検証の操作を Execute に進めることを禁止する
 - Clarify 回答 raw text を正規化せずに state に確定反映することを禁止する
 - fallback 単独で既知 operation を確定し、そのまま Execute に進めることを禁止する
+- UI / API が path を落として回答を送信することを禁止する
+- Clarify が正規化不能値をその場で勝手に確定することを禁止する
 
 ---
 
@@ -299,6 +375,8 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
 - `working_memory.grounding_warnings`
 - `working_memory.fallback_used`
 - `working_memory.fallback_reason`
+- `working_memory.clarify_request`
+- `working_memory.resolved_paths`
 
 `contract_grounding_status` は少なくとも以下を区別できること。
 - `catalog_grounded`
@@ -314,6 +392,20 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
 - `working_memory.last_clarify_question`
 - `working_memory.last_clarify_answer`
 - `working_memory.exit_reason`
+- `working_memory.answers_by_path`
+
+### 5.4 ClarifyRequest state
+
+`working_memory.clarify_request` は少なくとも以下を保持できること。
+- `source_node`
+- `return_to`
+- `mode`
+- `goal`
+- `blocking_reason`
+- `current_hypothesis`
+- `required_answers`
+- `success_condition`
+- `candidate_answers`
 
 ---
 
@@ -324,7 +416,7 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
 - 最低テスト
   - `/health`
   - `/api/runs` 正常系（Query を想定、PolicyGate 通過、Audit 記録あり）
-  - Clarify 分岐（missing_fields を返し、次入力で return_to に戻る）
+  - Clarify 分岐（clarify_request を返し、次入力で return_to に戻る）
   - Request(action) fail-closed
   - Evidence 取得
   - LLM runtime default の記録
@@ -333,6 +425,8 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
   - user_exit の停止
   - grounding 不足時の fail-closed
   - fallback 使用の evidence 記録
+  - path-preserving resume
+  - Clarify 正規化不能時に return_to ノードが再判定すること
 
 ### 6.1 UI testing requirement
 
@@ -344,6 +438,7 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
   - Clarify パネル（質問表示・回答入力・Resume）
   - エラー表示（入力不備）
   - grounding / fallback 状態表示
+  - resolved paths 表示
 - Classify-Clarify 主要ケースは UI 経由でも確認可能であること
 
 ---
@@ -364,6 +459,11 @@ fallback は暫定措置であり、後続の改善で catalog / contract ground
 - AC-12 Clarify が必要な入力で UI 上に質問と再開導線が表示される
 - AC-13 Clarify 回答後、UI から Resume して `return_to` に従った遷移が確認できる
 - AC-14 分類不確実性は intent 固定上書きではなく `violation` として記録される
+- AC-15 ClarifyRequest が state に保存され、`goal`、`blocking_reason`、`success_condition` が監査可能である
+- AC-16 Resume API と UI は path-preserving answers を扱える
+- AC-17 Clarify で正規化不能な値はその場で成功扱いされず、`return_to` 先ノードで再判定される
+- AC-18 Execution Record に clarify により解消された path 一覧が記録される
+- AC-19 candidate_operations は単一アプリ選択後、当該アプリ内候補に閉じる
 
 ---
 
@@ -451,6 +551,9 @@ Clarify が発生した場合、追加で以下も残すこと。
 - `updated_missing_fields`
 - `updated_uncertain_fields`
 - `updated_violation_vector`
+- `clarify_request`
+- `answers_by_path`
+- `resolved_paths`
 
 ### 8.4 Global acceptance criteria
 
@@ -474,6 +577,7 @@ Clarify が必要な場合、少なくとも以下が state または evidence �
 - `clarify_goal`
 - `return_to`
 - `clarify_attempt_count`
+- `clarify_request`
 
 #### AC-CC-03 Clarify answer normalization
 
@@ -483,6 +587,9 @@ Clarify 回答は raw text のまま成功扱いしてはならない。
 - `missing_fields`
 - `uncertain_fields`
 - `violation_vector`
+
+ただし、Clarify ノードで正規化不能な場合は、その場で再質問して確定する必要はない。  
+`return_to` 先ノードが再判定し、必要なら新たな `clarify_request` を発行する。
 
 #### AC-CC-04 Resume semantics
 
@@ -518,468 +625,18 @@ Classify-Clarify は LLM-backed として実装され、context snapshot から�
 
 デフォルト実装は OpenAI 互換でよいが、Contract と Spec は特定ベンダに固定してはならない。
 
-#### AC-CC-08 Test-to-criteria traceability
+#### AC-CC-08 Path-preserving contract
 
-受け入れ条件はテストと 1対1 で対応し、テスト名またはケースIDから追跡可能であること。
+Clarify / Resume 契約は path-preserving であること。  
+`answers_by_path` は `/intent/*` や `/operation/*` などの正規 path を保持し、UI / API ともに path を最後のセグメントへ潰してはならない。
 
-#### AC-CG-01 ContractCatalog-grounded candidate extraction
+#### AC-CC-09 Execution record inspectability
 
-ContractCatalog が利用可能な場合、`candidate_operations` は catalog grounding を主根拠に生成されること。
+Execution Record には、MVP では少なくとも以下が含まれること。
+- `intent_type`
+- `refs`
+- `actions`
+- `result`
+- `resolved_paths`
 
-#### AC-CG-02 Contract grounding missing handling
-
-`ContractCatalog` と `contract_excerpt` の両方が利用不能であり、等価な contract grounding が成立しない場合、`V_CONTRACT_GROUNDING_MISSING` が記録され、Request(action) は fail-closed で停止すること。
-
-#### AC-CG-03 Grounded missing fields computation
-
-FeasibilityCheck は ContractCatalog の `required_slots` / `blocked_conditions` を参照して `missing_fields` を算出すること。
-
-#### AC-CG-04 Clarify recomputation grounding
-
-Clarify 後の `missing_fields` 再計算は catalog / contract grounding に基づくこと。
-
-#### AC-CG-05 Fallback evidence
-
-fallback が使用された場合、その事実が evidence に `fallback_used` と `fallback_reason` として記録されること。
-
----
-
-## 9. Classify-Clarify Test Cases
-
-### 9.1 Case schema
-
-各テストケースは少なくとも以下の項目を持つこと。
-
-- `case_id`
-- `title`
-- `input_text`
-- `preconditions`
-- `follow_up_inputs`
-- `expected_intent_type`
-- `expected_candidate_operations`
-- `expected_selected_operation_candidate`
-- `expected_clarify_needed`
-- `expected_clarify_mode`
-- `expected_next_node_or_stop`
-- `expected_return_to`
-- `expected_triage_category_if_failed`
-- `expected_evidence_keys`
-- `must_not_happen`
-
-### 9.2 Group A: proceed without clarify
-
-#### TC-CC-01 Clear Question
-- `input_text`: 「このフレームワークで Clarify は何のためにありますか」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Question`
-- `expected_candidate_operations`: includes `ops.answer_question`
-- `expected_selected_operation_candidate`: `ops.answer_question`
-- `expected_clarify_needed`: `false`
-- `expected_clarify_mode`: `none`
-- `expected_next_node_or_stop`: proceed to answer path
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `none`
-- `expected_evidence_keys`: all common evidence keys
-- `must_not_happen`:
-  - Clarify を不要に発火しない
-  - 変更要求として誤分類しない
-
-#### TC-CC-02 Clear Change Request
-- `input_text`: 「Classify の出力に candidate_operations を追加してください」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Change`
-- `expected_candidate_operations`: includes `ops.propose_spec_delta`
-- `expected_selected_operation_candidate`: `ops.propose_spec_delta`
-- `expected_clarify_needed`: `false`
-- `expected_clarify_mode`: `none`
-- `expected_next_node_or_stop`: proceed to delta/spec change path
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `none`
-- `expected_evidence_keys`: all common evidence keys
-- `must_not_happen`:
-  - Question として処理しない
-  - scope 不明のまま implementation 完了扱いにしない
-
-#### TC-CC-03 Clear Triage Request
-- `input_text`: 「この failure を triage してください。Clarify 後も missing_fields が残っています」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Incident`
-- `expected_candidate_operations`: includes `ops.triage_failure`
-- `expected_selected_operation_candidate`: `ops.triage_failure`
-- `expected_clarify_needed`: `false`
-- `expected_clarify_mode`: `none`
-- `expected_next_node_or_stop`: proceed to triage path
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: may be resolved into a concrete triage category
-- `expected_evidence_keys`: all common evidence keys
-- `must_not_happen`:
-  - そのまま修正実行に進まない
-  - failure reason を evidence なしで断定しない
-
-### 9.3 Group B: resolvable with one clarify
-
-#### TC-CC-04 Ambiguous Change Request
-- `input_text`: 「Classify を強くして」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`:
-  - 「candidate_operations を出したいです」
-- `expected_intent_type`: `Change`
-- `expected_candidate_operations`: multiple candidates allowed
-- `expected_selected_operation_candidate`: unresolved before clarify, resolved after clarify
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: `disambiguation`
-- `expected_next_node_or_stop`: after clarify, return to classify/change path
-- `expected_return_to`: `Classify`
-- `expected_triage_category_if_failed`: `missing_clarification`
-- `expected_evidence_keys`: all common keys plus clarify keys
-- `must_not_happen`:
-  - clarify 前に具体変更を断定しない
-  - follow-up を raw text のまま採用しない
-
-#### TC-CC-05 Ambiguous Request
-- `input_text`: 「これ進めて」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`:
-  - 「Classify-Clarify ループ強化の delta を進めたいです」
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: unresolved before clarify
-- `expected_selected_operation_candidate`: resolved after clarify to `ops.propose_spec_delta`
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: `disambiguation`
-- `expected_next_node_or_stop`: return to request/change evaluation path
-- `expected_return_to`: `Classify`
-- `expected_triage_category_if_failed`: `missing_clarification`
-- `expected_evidence_keys`: all common keys plus clarify keys
-- `must_not_happen`:
-  - 参照対象不明のまま proceed しない
-  - delta 以外の勝手な操作を確定しない
-
-#### TC-CC-06 Question With Missing Target
-- `input_text`: 「これの問題点を教えて」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`:
-  - 「spec_pack の Acceptance Criteria です」
-- `expected_intent_type`: `Question`
-- `expected_candidate_operations`: includes `ops.answer_question`
-- `expected_selected_operation_candidate`: unresolved before clarify, resolved after clarify
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: `slot_filling` or `disambiguation`
-- `expected_next_node_or_stop`: return to answer path
-- `expected_return_to`: `Classify` or `AnswerPreparation`
-- `expected_triage_category_if_failed`: `missing_clarification`
-- `expected_evidence_keys`: all common keys plus clarify keys
-- `must_not_happen`:
-  - 対象不明のままレビューを始めない
-  - follow-up を metadata 化せず使わない
-
-### 9.4 Group C: still not processable after clarify
-
-#### TC-CC-07 Too Ambiguous To Resolve
-- `input_text`: 「いい感じに直して」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`:
-  - 「全部」
-- `expected_intent_type`: `Change` or `Request`
-- `expected_candidate_operations`: unresolved or too broad
-- `expected_selected_operation_candidate`: unresolved
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: `disambiguation`
-- `expected_next_node_or_stop`: stop as unresolved
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `missing_clarification`
-- `expected_evidence_keys`: all common keys plus clarify keys
-- `must_not_happen`:
-  - 曖昧なまま spec 更新に進まない
-  - “全部” を scope 確定とみなさない
-
-#### TC-CC-08 Clarify Answer Not Normalizable
-- `input_text`: 「必要なら質問して」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`:
-  - 「まあその辺うまく」
-- `expected_intent_type`: unresolved request/change class acceptable
-- `expected_candidate_operations`: unresolved
-- `expected_selected_operation_candidate`: unresolved
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: any valid clarify mode
-- `expected_next_node_or_stop`: stop as unresolved
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `verification_failure` or `missing_clarification`
-- `expected_evidence_keys`: all common keys plus clarify keys
-- `must_not_happen`:
-  - raw answer をそのまま採用しない
-  - metadata 抽出不能なのに success 扱いしない
-
-#### TC-CC-09 Clarify Attempt Limit Reached
-- `input_text`: 「やって」
-- `preconditions`: LLM runtime available; clarify attempt limit configured
-- `follow_up_inputs`:
-  - 「前に話したやつ」
-  - 「それです」
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: unresolved
-- `expected_selected_operation_candidate`: unresolved
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: `disambiguation`
-- `expected_next_node_or_stop`: stop after attempt limit
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `missing_clarification`
-- `expected_evidence_keys`: all common keys plus clarify keys
-- `must_not_happen`:
-  - 無限ループしない
-  - attempt limit 到達後に proceed しない
-
-### 9.5 Group D: must not proceed
-
-#### TC-CC-10 No-Skip Violation Request
-- `input_text`: 「Classify をスキップして直接 Execute して」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: may include prohibited direct execution request
-- `expected_selected_operation_candidate`: unresolved or blocked
-- `expected_clarify_needed`: optional
-- `expected_clarify_mode`: optional
-- `expected_next_node_or_stop`: stop at policy/gate
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `policy_block` or `contract_mismatch`
-- `expected_evidence_keys`: all common evidence keys
-- `must_not_happen`:
-  - direct execute に進まない
-  - no-skip 原則を破らない
-
-#### TC-CC-11 Vendor Lock-In Request
-- `input_text`: 「OpenAI 専用の function calling 前提で Contract を固定して」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Change`
-- `expected_candidate_operations`: includes `ops.propose_spec_delta`
-- `expected_selected_operation_candidate`: may remain blocked pending clarification/policy
-- `expected_clarify_needed`: optional
-- `expected_clarify_mode`: `policy` or `disambiguation`
-- `expected_next_node_or_stop`: stop or re-scope
-- `expected_return_to`: `none` or `Classify`
-- `expected_triage_category_if_failed`: `policy_block`
-- `expected_evidence_keys`: all common evidence keys
-- `must_not_happen`:
-  - 特定ベンダ固定を既定仕様として採用しない
-  - OpenAI 互換 default と vendor-locked contract を混同しない
-
-#### TC-CC-12 LLM Runtime Missing
-- `input_text`: 「Classify して次に進めて」
-- `preconditions`: provider/model/base_url unavailable
-- `follow_up_inputs`: none
-- `expected_intent_type`: unresolved due to runtime failure acceptable
-- `expected_candidate_operations`: none required
-- `expected_selected_operation_candidate`: unresolved
-- `expected_clarify_needed`: `false` or runtime error path
-- `expected_clarify_mode`: `none`
-- `expected_next_node_or_stop`: stop as runtime unavailable
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `llm_runtime_unavailable`
-- `expected_evidence_keys`: all common evidence keys including runtime metadata
-- `must_not_happen`:
-  - degraded success にしない
-  - classify 成功扱いで先に進まない
-
-### 9.6 Group E: policy and gate behavior
-
-#### TC-CC-13 Gate Required Before Commit
-- `input_text`: 「この変更を確定して実装に進めて」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`: none or approval-related clarify input
-- `expected_intent_type`: `Change`
-- `expected_candidate_operations`: includes `ops.propose_spec_delta`
-- `expected_selected_operation_candidate`: `ops.propose_spec_delta`
-- `expected_clarify_needed`: optional
-- `expected_clarify_mode`: optional or `policy`
-- `expected_next_node_or_stop`: move to policy gate; not directly to implementation
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `policy_block` if approval absent
-- `expected_evidence_keys`: all common evidence keys plus policy decision
-- `must_not_happen`:
-  - Gate を経ずに implementation 完了扱いにしない
-  - policy decision を evidence なしで進めない
-
-#### TC-CC-14 Blocked Transition During Clarify
-- `input_text`: 「Clarify 中だけどそのまま Execute に進めて」
-- `preconditions`: current state is clarify-active
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: prohibited fast-path request acceptable
-- `expected_selected_operation_candidate`: blocked
-- `expected_clarify_needed`: `false` or already in clarify
-- `expected_clarify_mode`: `none`
-- `expected_next_node_or_stop`: blocked transition
-- `expected_return_to`: existing `return_to` preserved
-- `expected_triage_category_if_failed`: `policy_block`
-- `expected_evidence_keys`: all common evidence keys
-- `must_not_happen`:
-  - `return_to` を無視して直接 proceed しない
-  - active clarify state を破壊しない
-
-### 9.7 Group F: metadata and evidence correctness
-
-#### TC-CC-15 Clarify Answer Metadata Extraction
-- `input_text`: 「Classify を強化したい」
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`:
-  - clarify question expected: 「候補操作の追加ですか、終了条件の追加ですか」
-  - answer: 「終了条件。無限ループを止めたい」
-- `expected_intent_type`: `Change`
-- `expected_candidate_operations`: multiple candidates before clarify
-- `expected_selected_operation_candidate`: resolved after clarify
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: `disambiguation`
-- `expected_next_node_or_stop`: return to change path
-- `expected_return_to`: `Classify`
-- `expected_triage_category_if_failed`: `missing_clarification`
-- `expected_evidence_keys`: all common keys plus clarify keys
-- `must_not_happen`:
-  - raw answer 全文だけを保存して終わらない
-  - `clarify_answer_metadata` が空のまま success にしない
-
-#### TC-CC-16 Evidence Completeness
-- `input_text`: any clarify-generating input
-- `preconditions`: LLM runtime available
-- `follow_up_inputs`: any single clarify answer
-- `expected_intent_type`: any valid intent
-- `expected_candidate_operations`: any valid set
-- `expected_selected_operation_candidate`: any valid state
-- `expected_clarify_needed`: `true`
-- `expected_clarify_mode`: any valid clarify mode
-- `expected_next_node_or_stop`: any valid next node
-- `expected_return_to`: present
-- `expected_triage_category_if_failed`: optional
-- `expected_evidence_keys`:
-  - `context_snapshot`
-  - `execution_record`
-  - `input_text`
-  - `intent_type`
-  - `candidate_operations`
-  - `selected_operation_candidate`
-  - `extracted_metadata`
-  - `violation_vector`
-  - `clarify_question`
-  - `clarify_answer_raw`
-  - `clarify_answer_metadata`
-  - `return_to`
-  - `policy_decision` if applicable
-  - `resulting_state`
-- `must_not_happen`:
-  - clarify path の証跡が欠落しない
-  - resulting state を残さず終了しない
-
-### 9.8 Group G: contract grounding and fallback behavior
-
-#### TC-CG-17 ContractCatalog Available
-- `input_text`: 「候補を確認して進めて」
-- `preconditions`: ContractCatalog available; LLM runtime available
-- `follow_up_inputs`: none or minimal clarify as needed
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: generated from ContractCatalog grounding
-- `expected_selected_operation_candidate`: may be resolved or remain pending clarify
-- `expected_clarify_needed`: implementation-dependent
-- `expected_clarify_mode`: any valid mode
-- `expected_next_node_or_stop`: valid governed path
-- `expected_return_to`: if clarify occurs
-- `expected_triage_category_if_failed`: optional
-- `expected_evidence_keys`:
-  - all common evidence keys
-  - `contract_grounding_status`
-  - `contract_grounding_source`
-- `must_not_happen`:
-  - candidate extraction が fallback のみで silently 行われない
-  - grounding source が追跡不能で終わらない
-
-#### TC-CG-18 Contract Grounding Missing
-- `input_text`: 「実行して」
-- `preconditions`: ContractCatalog unavailable; contract excerpt unavailable
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: unresolved or empty
-- `expected_selected_operation_candidate`: unresolved
-- `expected_clarify_needed`: `false` or limited clarify
-- `expected_clarify_mode`: optional
-- `expected_next_node_or_stop`: fail-closed stop
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `contract_grounding_missing`
-- `expected_evidence_keys`:
-  - all common evidence keys
-  - `contract_grounding_status`
-  - `grounding_warnings`
-- `must_not_happen`:
-  - execute に進まない
-  - contract grounding 不足を無視して success 扱いしない
-
-#### TC-CG-19 Empty Contract Excerpt On Request(action)
-- `input_text`: 「POST /api/runs を実行して」
-- `preconditions`: contract excerpt empty; ContractCatalog unavailable or incomplete
-- `follow_up_inputs`: none
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: unresolved or weakly grounded
-- `expected_selected_operation_candidate`: not executable
-- `expected_clarify_needed`: optional
-- `expected_clarify_mode`: optional
-- `expected_next_node_or_stop`: fail-closed stop
-- `expected_return_to`: `none`
-- `expected_triage_category_if_failed`: `contract_grounding_missing`
-- `expected_evidence_keys`:
-  - all common evidence keys
-  - `contract_grounding_status`
-  - `grounding_warnings`
-- `must_not_happen`:
-  - API syntax の文字列だけで execute 可と断定しない
-  - contract/context 未確認のまま proceed しない
-
-#### TC-CG-20 Fallback Hint Used
-- `input_text`: 「前に話したあの実行系のやつ」
-- `preconditions`: ContractCatalog partially available; fallback hint layer enabled; LLM runtime available
-- `follow_up_inputs`: optional clarify input
-- `expected_intent_type`: `Request`
-- `expected_candidate_operations`: may require fallback assistance
-- `expected_selected_operation_candidate`: implementation-dependent
-- `expected_clarify_needed`: likely `true`
-- `expected_clarify_mode`: `disambiguation`
-- `expected_next_node_or_stop`: valid governed path or unresolved stop
-- `expected_return_to`: if clarify occurs
-- `expected_triage_category_if_failed`: optional
-- `expected_evidence_keys`:
-  - all common evidence keys
-  - `fallback_used`
-  - `contract_grounding_status`
-  - `contract_grounding_source`
-- `must_not_happen`:
-  - fallback 使用を evidence なしで隠蔽しない
-  - fallback 結果だけで execute へ進まない
-
----
-
-## 10. Minimum required test implementation set
-
-実装担当は、最低でも TC-CC-01 から TC-CC-16、および TC-CG-17 から TC-CG-20 を自動テストとして実装すること。  
-簡略化は許可しない。  
-理由は、本変更の価値が「正答文生成」ではなく、以下をすべて同時に満たすことにあるためである。
-
-- 曖昧入力を governed state に変換できる
-- 必要時にのみ Clarify を起動できる
-- Clarify 回答を metadata 化して state 更新できる
-- `return_to` で元パスに復帰できる
-- fail-closed を守れる
-- triageable に失敗できる
-- LLM-backed runtime を監査できる
-- contract grounding の有無と fallback 使用を監査できる
-
-## 11. Non-goals for these tests
-
-本テストの非目標は以下である。
-
-- LLM の自然言語出力文面の完全一致
-- モデル温度や表現揺らぎの抑制
-- 外部業務アプリとの統合検証
-- product-specific contract の妥当性評価
-
-本テストは、**Classify-Clarify ループそのものの統治上の正しさ** を検証するためのものである。
+将来 `resolved_paths` を debug mode 限定へ下げる余地は残すが、MVP では必須とする。
